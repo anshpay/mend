@@ -1,0 +1,1 @@
+**Crashpad / Electron:** identify the app, Electron/runtime version, renderer/GPU/utility process where evidence allows, and related logs. A minidump may omit threads or symbols; state those limits. Do not infer an app-level cause from a renderer crash alone.

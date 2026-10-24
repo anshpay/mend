@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Re-applying mend patches
+When = PostTransaction
+# AbortOnFail is intentionally omitted so a patch failure cannot abort pacman.
+Exec = /usr/bin/mend reapply --stdin
+NeedsTargets

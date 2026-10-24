@@ -1,0 +1,1 @@
+**systemd-oomd:** the unit was killed proactively because its cgroup exceeded memory-pressure or swap limits, not because the app crashed. Read `MEMORY_PSI` in `crash.md`, `oomctl`, and `journalctl -u systemd-oomd` around the time. Identify what was using memory; do not patch the app without separate evidence of a leak or runaway allocation.

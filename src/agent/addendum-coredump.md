@@ -1,0 +1,1 @@
+**Native coredump:** check `coredumpctl list <exe>`, invocation command line, resource/OOM evidence, package ownership/version, and all thread stacks. Symbolize with `gdb`/debuginfod when possible. Report unresolved frames explicitly.

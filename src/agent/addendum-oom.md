@@ -1,0 +1,1 @@
+**OOM:** establish which process the kernel killed and check contemporaneous memory pressure with `free -h` and journal records. An OOM kill is not evidence of an application defect; do not patch the app without separate evidence.

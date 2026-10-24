@@ -1,0 +1,18 @@
+[Unit]
+Description=mend crash history and notification daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+# For a ~/.cargo/bin install, run `systemctl --user edit mendd.service` and add:
+# [Service]
+# ExecStart=
+# ExecStart=%h/.cargo/bin/mend daemon
+ExecStart=/usr/bin/mend daemon
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=24M
+
+[Install]
+WantedBy=default.target
