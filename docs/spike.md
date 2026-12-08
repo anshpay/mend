@@ -91,9 +91,10 @@ watch-registration, and read errors.
 
 Daemon configuration is read from `config/config.toml` under the mend config
 directory. Supported keys are `dedupe_seconds` (default 60), `ignore` (list of
-substring or `*` wildcard patterns), and `coredump_notify` (`auto`, `always`,
-or `never`). `MEND_DEDUPE_SECONDS` and comma-separated `MEND_IGNORE` override
-the corresponding file settings.
+substring or `*` wildcard patterns), `coredump_notify` (`auto`, `always`, or
+`never`), and `daemon_core_symbolize` (default `false`; opt-in core-dump
+symbolization for background crash grouping). `MEND_DEDUPE_SECONDS` and
+comma-separated `MEND_IGNORE` override the corresponding file settings.
 
 ## Resource measurements
 

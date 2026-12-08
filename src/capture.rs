@@ -163,6 +163,7 @@ fn record_failure(
     let package = exe
         .as_deref()
         .and_then(|p| crate::util::owning_package(Path::new(p)));
+    let details = build_failure_details(reason, argv);
     let crash = crate::db::Crash {
         id: 0,
         time: stamp,
@@ -175,11 +176,16 @@ fn record_failure(
         package: package.as_ref().map(|p| p.0.clone()),
         version: package.map(|p| p.1),
         bundle_path: Some(file.to_string_lossy().into_owned()),
-        details: Some(json!({"reason": reason, "argv": argv}).to_string()),
+        details: Some(details),
     };
     let id = record(crash)?;
     eprintln!("\nmend recorded crash #{id}. Run `mend debug {id}` for details.");
     Ok(())
+}
+
+fn build_failure_details(reason: &str, argv: &[String]) -> String {
+    let redacted_argv = crate::agent::redact::redact_argv(argv);
+    json!({"reason": reason, "argv": redacted_argv}).to_string()
 }
 
 /// Writes one crash's stderr to its own file. Instances of one program can
@@ -223,6 +229,14 @@ fn write_stderr_log(
 /// notifies under the same policy the daemon uses for journal sources.
 pub fn record(crash: crate::db::Crash) -> Result<i64> {
     let mut conn = crate::db::open()?;
+    record_with_notifier(&mut conn, crash, send_notification)
+}
+
+fn record_with_notifier(
+    conn: &mut rusqlite::Connection,
+    crash: crate::db::Crash,
+    notify_fn: impl FnOnce(&str, i64, bool) -> bool,
+) -> Result<i64> {
     let reason = crash
         .details
         .as_deref()
@@ -253,8 +267,8 @@ pub fn record(crash: crate::db::Crash) -> Result<i64> {
         reason: exception.as_deref().or(outcome.as_deref()),
         frames: &frames,
     });
-    let (id, group) = crate::db::record_crash(&mut conn, &crash, &signature)?;
-    let notify = crate::daemon::notification_policy(
+    let (id, group) = crate::db::record_crash(conn, &crash, &signature)?;
+    let policy_ok = crate::daemon::notification_policy(
         group.last_notified,
         group.last_notified_version.as_deref(),
         group.version.as_deref(),
@@ -262,9 +276,15 @@ pub fn record(crash: crate::db::Crash) -> Result<i64> {
         DEDUPE_SECONDS,
         false,
     );
-    if notify && send_notification(&crash.program, id) {
+    let (mut should_notify, mut is_regression) =
+        crate::daemon::should_notify_for_status(&group.status, policy_ok);
+    if is_regression && !crate::db::reopen_resolved_group(conn, group.id)? {
+        should_notify = false;
+        is_regression = false;
+    }
+    if should_notify && notify_fn(&crash.program, id, is_regression) {
         crate::db::mark_group_notified(
-            &conn,
+            conn,
             group.id,
             crash.time,
             group.version.as_deref(),
@@ -325,12 +345,22 @@ fn runtime_executable(argv: &[String]) -> &str {
         .unwrap_or_else(|| argv.first().map(String::as_str).unwrap_or(""))
 }
 
+fn wrapper_notification_text(program: &str, id: i64, is_regression: bool) -> (String, String) {
+    if is_regression {
+        crate::daemon::regression_notification_text(program)
+    } else {
+        (
+            format!("{program} failed"),
+            format!("Crash #{id}. Click to debug with your agent."),
+        )
+    }
+}
+
 /// The sender can wait for the popup to be dismissed; a wrapped command's exit
 /// must not. Once it has had time to show, count it as delivered.
-fn send_notification(program: &str, id: i64) -> bool {
+fn send_notification(program: &str, id: i64, is_regression: bool) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    let summary = format!("{program} failed");
-    let body = format!("Crash #{id}. Click to debug with your agent.");
+    let (summary, body) = wrapper_notification_text(program, id, is_regression);
     std::thread::spawn(move || {
         let sent = crate::daemon::notify::send_blocking(
             &summary,
@@ -344,7 +374,10 @@ fn send_notification(program: &str, id: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tail, write_stderr_log};
+    use super::{
+        Tail, build_failure_details, record_with_notifier, wrapper_notification_text,
+        write_stderr_log,
+    };
 
     #[test]
     fn same_second_failures_keep_separate_stderr_logs() {
@@ -362,5 +395,146 @@ mod tests {
         tail.push(b"ab");
         tail.push(b"cdef");
         assert_eq!(tail.into_vec(), b"cdef");
+    }
+
+    #[test]
+    fn failure_details_redacts_secrets_in_argv() {
+        let argv = vec![
+            "curl".into(),
+            "-H".into(),
+            "Authorization: Bearer supersecret123456".into(),
+            "--api-key=secret_val[1],2".into(),
+            "--user".into(),
+            "alice:hunter2".into(),
+            "https://alice:p;ss@api.example.com/v1".into(),
+        ];
+        let details = build_failure_details("exit", &argv);
+        let parsed: serde_json::Value = serde_json::from_str(&details).unwrap();
+        let stored: Vec<&str> = parsed["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(stored[0], "curl");
+        assert_eq!(stored[1], "-H");
+        assert_eq!(stored[2], "Authorization: Bearer [REDACTED]");
+        assert_eq!(stored[3], "--api-key=[REDACTED]");
+        assert_eq!(stored[4], "--user");
+        assert_eq!(stored[5], "[REDACTED]");
+        assert_eq!(stored[6], "https://alice:[REDACTED]@api.example.com/v1");
+        assert!(!details.contains("supersecret123456"));
+        assert!(!details.contains("secret_val"));
+        assert!(!details.contains("hunter2"));
+        assert!(!details.contains("p;ss"));
+    }
+
+    #[test]
+    fn record_does_not_overwrite_concurrent_mute_on_regression_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open_at(&dir.path().join("mend.db")).unwrap();
+        let crash = crate::db::Crash {
+            time: 1_000,
+            source: crate::db::Source::Wrapper,
+            program: "mytool".into(),
+            exe: Some("/usr/bin/mytool".into()),
+            exit_code: Some(1),
+            details: Some(r#"{"reason":"exit","argv":["mytool"]}"#.into()),
+            ..Default::default()
+        };
+        let sig = crate::signature::compute(&crate::signature::Input {
+            source: crash.source,
+            target: "/usr/bin/mytool",
+            reason: Some("exit 1"),
+            frames: &[],
+        });
+        let (_, group) = crate::db::record_crash(&mut conn, &crash, &sig).unwrap();
+        crate::db::set_group_status(&conn, group.id, "muted").unwrap();
+
+        // Conditional reopen must NOT flip a muted group back to open.
+        assert!(!crate::db::reopen_resolved_group(&conn, group.id).unwrap());
+        assert_eq!(
+            crate::db::get_group(&conn, group.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "muted"
+        );
+    }
+
+    #[test]
+    fn record_respects_muted_and_reopens_resolved_wrapper_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open_at(&dir.path().join("mend.db")).unwrap();
+        let base_crash = || crate::db::Crash {
+            time: 1_000,
+            source: crate::db::Source::Wrapper,
+            program: "mytool".into(),
+            exe: Some("/usr/bin/mytool".into()),
+            exit_code: Some(1),
+            details: Some(r#"{"reason":"exit","argv":["mytool"]}"#.into()),
+            ..Default::default()
+        };
+
+        // Initial crash notifies (non-regression).
+        let mut calls = Vec::new();
+        let id1 = record_with_notifier(&mut conn, base_crash(), |p, id, reg| {
+            calls.push((p.to_owned(), id, reg));
+            true
+        })
+        .unwrap();
+        assert_eq!(calls, vec![("mytool".into(), id1, false)]);
+        let group_id: i64 = conn
+            .query_row("SELECT group_id FROM crashes WHERE id = ?1", [id1], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // Muted group must not notify even well past the dedupe window.
+        crate::db::set_group_status(&conn, group_id, "muted").unwrap();
+        calls.clear();
+        let mut muted_crash = base_crash();
+        muted_crash.time = 2_000;
+        record_with_notifier(&mut conn, muted_crash, |p, id, reg| {
+            calls.push((p.to_owned(), id, reg));
+            true
+        })
+        .unwrap();
+        assert!(calls.is_empty(), "muted group should not notify");
+        assert_eq!(
+            crate::db::get_group(&conn, group_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "muted"
+        );
+
+        // Resolved group reopens to "open" and notifies with regression wording.
+        crate::db::set_group_status(&conn, group_id, "resolved").unwrap();
+        let mut reg_crash = base_crash();
+        reg_crash.time = 2_010;
+        let id3 = record_with_notifier(&mut conn, reg_crash, |p, id, reg| {
+            calls.push((p.to_owned(), id, reg));
+            true
+        })
+        .unwrap();
+        assert_eq!(calls, vec![("mytool".into(), id3, true)]);
+        assert_eq!(
+            crate::db::get_group(&conn, group_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "open"
+        );
+
+        let (summary, body) = wrapper_notification_text("mytool", id3, true);
+        assert_eq!(summary, "Regression: mytool crashed again");
+        assert_eq!(body, "Previously marked resolved — click to debug");
+        let (summary, body) = wrapper_notification_text("mytool", id1, false);
+        assert_eq!(summary, "mytool failed");
+        assert_eq!(
+            body,
+            format!("Crash #{id1}. Click to debug with your agent.")
+        );
     }
 }

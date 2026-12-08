@@ -6,11 +6,12 @@ use std::fmt;
 
 use anyhow::{Context, Result};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// Where a crash record came from. Stored as its lowercase name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Source {
     #[default]
     Coredump,
@@ -218,6 +219,42 @@ pub struct CrashGroup {
     pub version: Option<String>,
     pub last_notified_version: Option<String>,
     pub last_burst_notified: Option<i64>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CrashGroupRow {
+    pub id: i64,
+    pub signature: String,
+    pub summary: String,
+    pub quality: String,
+    pub source: Source,
+    pub program: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub count: i64,
+    pub last_notified: Option<i64>,
+    pub last_notified_version: Option<String>,
+    pub status: String,
+}
+
+const CRASH_GROUP_COLS: &str = "id, signature, summary, quality, source, program, first_seen, last_seen, count, last_notified, last_notified_version, status";
+
+fn row_to_crash_group(r: &rusqlite::Row) -> rusqlite::Result<CrashGroupRow> {
+    Ok(CrashGroupRow {
+        id: r.get(0)?,
+        signature: r.get(1)?,
+        summary: r.get(2)?,
+        quality: r.get(3)?,
+        source: r.get(4)?,
+        program: r.get(5)?,
+        first_seen: r.get(6)?,
+        last_seen: r.get(7)?,
+        count: r.get(8)?,
+        last_notified: r.get(9)?,
+        last_notified_version: r.get(10)?,
+        status: r.get(11)?,
+    })
 }
 
 pub fn record_crash(
@@ -229,7 +266,10 @@ pub fn record_crash(
     tx.execute(
         "INSERT INTO crash_groups (signature, summary, quality, source, program, first_seen, last_seen, count)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1)
-         ON CONFLICT(signature) DO UPDATE SET last_seen = excluded.last_seen, count = count + 1",
+         ON CONFLICT(signature) DO UPDATE SET
+             first_seen = MIN(first_seen, excluded.first_seen),
+             last_seen = MAX(last_seen, excluded.last_seen),
+             count = count + 1",
         params![
             signature.key,
             signature.summary,
@@ -240,7 +280,7 @@ pub fn record_crash(
         ],
     )?;
     let mut group = tx.query_row(
-        "SELECT id, last_notified, last_notified_version, last_burst_notified
+        "SELECT id, last_notified, last_notified_version, last_burst_notified, status
          FROM crash_groups WHERE signature = ?1",
         [&signature.key],
         |r| {
@@ -250,6 +290,7 @@ pub fn record_crash(
                 version: None,
                 last_notified_version: r.get(2)?,
                 last_burst_notified: r.get(3)?,
+                status: r.get(4)?,
             })
         },
     )?;
@@ -379,6 +420,127 @@ pub fn group_crashes_since(conn: &Connection, group_id: i64, since: i64) -> Resu
     )?)
 }
 
+pub fn list_groups(
+    conn: &Connection,
+    limit: u32,
+    status_filter: Option<&str>,
+    program_filter: Option<&str>,
+    source_filter: Option<Source>,
+) -> Result<Vec<CrashGroupRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CRASH_GROUP_COLS} FROM crash_groups
+         WHERE CASE WHEN ?1 IS NULL THEN count > 0 ELSE status = ?1 END
+           AND (?2 IS NULL OR program = ?2)
+           AND (?3 IS NULL OR source = ?3)
+         ORDER BY last_seen DESC, id DESC
+         LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(
+        params![status_filter, program_filter, source_filter, limit],
+        row_to_crash_group,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn get_group(conn: &Connection, id: i64) -> Result<Option<CrashGroupRow>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {CRASH_GROUP_COLS} FROM crash_groups WHERE id = ?1"),
+            [id],
+            row_to_crash_group,
+        )
+        .optional()?)
+}
+
+pub fn set_group_status(conn: &Connection, id: i64, status: &str) -> Result<bool> {
+    anyhow::ensure!(
+        matches!(status, "open" | "muted" | "resolved"),
+        "invalid group status {status:?} (expected open, muted, or resolved)"
+    );
+    let updated = conn.execute(
+        "UPDATE crash_groups SET status = ?2 WHERE id = ?1",
+        params![id, status],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn reopen_resolved_group(conn: &Connection, id: i64) -> Result<bool> {
+    let updated = conn.execute(
+        "UPDATE crash_groups SET status = 'open' WHERE id = ?1 AND status = 'resolved'",
+        [id],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn has_refined_groups(conn: &Connection, source: Source, program: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM crash_groups
+            WHERE source = ?1 AND program = ?2 AND quality != 'Coarse'
+        )",
+        params![source, program],
+        |r| r.get::<_, i64>(0),
+    )? != 0)
+}
+
+pub fn get_crash_group_state(
+    conn: &Connection,
+    id: i64,
+    version: Option<String>,
+) -> Result<CrashGroup> {
+    Ok(conn.query_row(
+        "SELECT id, last_notified, last_notified_version, last_burst_notified, status
+         FROM crash_groups WHERE id = ?1",
+        [id],
+        |r| {
+            Ok(CrashGroup {
+                id: r.get(0)?,
+                last_notified: r.get(1)?,
+                version: version.clone(),
+                last_notified_version: r.get(2)?,
+                last_burst_notified: r.get(3)?,
+                status: r.get(4)?,
+            })
+        },
+    )?)
+}
+
+pub fn print_groups(
+    limit: u32,
+    status_filter: Option<&str>,
+    program_filter: Option<&str>,
+    source_filter: Option<Source>,
+    json: bool,
+) -> Result<()> {
+    let conn = open()?;
+    let groups = list_groups(&conn, limit, status_filter, program_filter, source_filter)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&groups)?);
+        return Ok(());
+    }
+    if groups.is_empty() {
+        println!("No crash groups recorded.");
+        return Ok(());
+    }
+    println!(
+        "{:>5}  {:<20}  {:>6}  {:<8}  {:<9}  {:<24}  SUMMARY",
+        "ID", "LAST SEEN", "COUNT", "STATUS", "SOURCE", "PROGRAM"
+    );
+    for g in groups {
+        println!(
+            "{:>5}  {:<20}  {:>6}  {:<8}  {:<9}  {:<24}  {}",
+            g.id,
+            crate::util::format_unix(g.last_seen),
+            format!("×{}", g.count),
+            g.status,
+            g.source,
+            truncate(&g.program, 24),
+            g.summary
+        );
+    }
+    Ok(())
+}
+
 const SCHEMA_PATCH_ORDER: &str = r#"
 ALTER TABLE patches ADD COLUMN patch_order INTEGER NOT NULL DEFAULT 0;
 UPDATE patches SET patch_order = created WHERE patch_order = 0;
@@ -386,6 +548,340 @@ UPDATE patches SET patch_order = created WHERE patch_order = 0;
 
 pub fn open() -> Result<Connection> {
     open_at(&crate::paths::db_path())
+}
+
+#[allow(dead_code)]
+pub fn open_readonly() -> Result<Option<Connection>> {
+    open_readonly_at(&crate::paths::db_path())
+}
+
+const MAX_IN_MEMORY_READONLY_DB_BYTES: u64 = 128 * 1024 * 1024;
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+pub fn open_readonly_at(path: &Path) -> Result<Option<Connection>> {
+    open_readonly_at_with_limit(path, MAX_IN_MEMORY_READONLY_DB_BYTES)
+}
+
+fn open_readonly_at_with_limit(
+    path: &Path,
+    max_in_memory_bytes: u64,
+) -> Result<Option<Connection>> {
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("resolve {}", path.display())),
+    };
+    let path = resolved.as_path();
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    };
+    anyhow::ensure!(
+        meta.is_file(),
+        "open {} read-only: not a regular file",
+        path.display()
+    );
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let timeout = std::time::Duration::from_secs(5);
+
+    let header = read_db_header(path)?;
+    if !is_wal_header(&header) {
+        let conn = open_readonly_probe(path, flags, timeout)
+            .with_context(|| format!("open {} read-only", path.display()))?;
+        return Ok(Some(conn));
+    }
+
+    for attempt in 0..3 {
+        let sidecars = inspect_sidecars(path)?;
+        if sidecars.journal {
+            anyhow::bail!(
+                "open {} read-only: unexpected rollback journal alongside WAL database",
+                path.display()
+            );
+        }
+        if sidecars.wal && sidecars.shm {
+            let uri = sqlite_readonly_uri(path, "mode=ro&readonly_shm=1")?;
+            match open_readonly_probe(Path::new(&uri), flags | OpenFlags::SQLITE_OPEN_URI, timeout)
+            {
+                Ok(conn) => return Ok(Some(conn)),
+                Err(err) => {
+                    // A live writer may have closed cleanly and removed -wal/-shm
+                    // between our check and open; retry once if sidecars are now gone.
+                    let after = inspect_sidecars(path)?;
+                    if attempt < 2 && !after.wal && !after.shm && !after.journal {
+                        continue;
+                    }
+                    return Err(err).with_context(|| format!("open {} read-only", path.display()));
+                }
+            }
+        }
+        if sidecars.wal || sidecars.shm {
+            anyhow::bail!(
+                "open {} read-only: incomplete WAL sidecars prevent read-only open without creating sidecar files",
+                path.display()
+            );
+        }
+
+        // Cleanly-closed WAL database with no sidecars on disk: read into a
+        // verified read-only in-memory SQLite connection so we never create
+        // -wal/-shm sidecars and never open a live database as immutable.
+        match open_clean_wal_in_memory(path, max_in_memory_bytes)? {
+            CleanWalSnapshot::Opened(conn) => return Ok(Some(conn)),
+            CleanWalSnapshot::Retry if attempt < 2 => continue,
+            CleanWalSnapshot::Retry => {
+                anyhow::bail!(
+                    "open {} read-only: database changed concurrently during read-only snapshot",
+                    path.display()
+                );
+            }
+            CleanWalSnapshot::NotWal => {
+                let conn = open_readonly_probe(path, flags, timeout)
+                    .with_context(|| format!("open {} read-only", path.display()))?;
+                return Ok(Some(conn));
+            }
+            CleanWalSnapshot::TooLarge => {
+                anyhow::bail!(
+                    "open {} read-only: WAL database exceeds {max_in_memory_bytes}-byte snapshot limit and cannot be opened without creating WAL sidecars",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "open {} read-only: failed after retries due to concurrent database changes",
+        path.display()
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SidecarState {
+    wal: bool,
+    shm: bool,
+    journal: bool,
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn sidecar_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+fn inspect_sidecars(path: &Path) -> Result<SidecarState> {
+    Ok(SidecarState {
+        wal: sidecar_exists(&sidecar_path(path, "-wal"))?,
+        shm: sidecar_exists(&sidecar_path(path, "-shm"))?,
+        journal: sidecar_exists(&sidecar_path(path, "-journal"))?,
+    })
+}
+
+fn read_db_header(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("open {} read-only", path.display()))?;
+    let mut buf = vec![0u8; 100];
+    let mut read = 0usize;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+        }
+    }
+    buf.truncate(read);
+    Ok(buf)
+}
+
+fn is_wal_header(header: &[u8]) -> bool {
+    header.len() >= 20
+        && &header[..16] == SQLITE_HEADER_MAGIC
+        && (header[18] == 2 || header[19] == 2)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+enum CleanWalSnapshot {
+    Opened(Connection),
+    Retry,
+    NotWal,
+    TooLarge,
+}
+
+fn open_clean_wal_in_memory(path: &Path, max_bytes: u64) -> Result<CleanWalSnapshot> {
+    use std::io::Read;
+    use std::os::unix::fs::FileExt;
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("open {} read-only", path.display()))?;
+    let before_sidecars = inspect_sidecars(path)?;
+    if before_sidecars.wal || before_sidecars.shm || before_sidecars.journal {
+        return Ok(CleanWalSnapshot::Retry);
+    }
+    let before = FileStamp::from_metadata(
+        &file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?,
+    );
+    if before.len < 100 {
+        return Ok(CleanWalSnapshot::NotWal);
+    }
+    if before.len > max_bytes {
+        return Ok(CleanWalSnapshot::TooLarge);
+    }
+
+    let expected_len = usize::try_from(before.len)
+        .with_context(|| format!("database {} too large for memory", path.display()))?;
+    let mut buf = Vec::with_capacity(expected_len);
+    let read_len = (&mut file)
+        .take(before.len.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    if read_len != expected_len {
+        return Ok(CleanWalSnapshot::Retry);
+    }
+    if !is_wal_header(&buf) {
+        return Ok(CleanWalSnapshot::NotWal);
+    }
+
+    let after_sidecars = inspect_sidecars(path)?;
+    if after_sidecars.wal || after_sidecars.shm || after_sidecars.journal {
+        return Ok(CleanWalSnapshot::Retry);
+    }
+    let after_fd = FileStamp::from_metadata(
+        &file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?,
+    );
+    let after_path = FileStamp::from_metadata(
+        &std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?,
+    );
+    if after_fd != before || after_path != before {
+        return Ok(CleanWalSnapshot::Retry);
+    }
+    let mut header_after = [0u8; 100];
+    if file.read_exact_at(&mut header_after, 0).is_err() || header_after != buf[..100] {
+        return Ok(CleanWalSnapshot::Retry);
+    }
+
+    // Patch only our private in-memory copy from WAL (2, 2) to rollback (1, 1)
+    // because no WAL sidecar exists and SQLite's memdb VFS does not use WAL.
+    buf[18] = 1;
+    buf[19] = 1;
+
+    let conn = deserialize_readonly_in_memory(&buf)
+        .with_context(|| format!("open {} read-only", path.display()))?;
+    Ok(CleanWalSnapshot::Opened(conn))
+}
+
+fn deserialize_readonly_in_memory(bytes: &[u8]) -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    let size_u64 = u64::try_from(bytes.len()).context("database buffer size overflow")?;
+    let size_i64 = i64::try_from(bytes.len()).context("database buffer size overflow")?;
+    anyhow::ensure!(size_i64 > 0, "cannot deserialize empty database");
+
+    // SAFETY: sqlite3_malloc64 returns a heap buffer owned by SQLite's allocator;
+    // we verify non-null, copy `bytes.len()` bytes into it, and immediately hand
+    // ownership to `sqlite3_deserialize` with `SQLITE_DESERIALIZE_FREEONCLOSE`,
+    // which frees the buffer on error or when `conn` closes.
+    let rc = unsafe {
+        let ptr = rusqlite::ffi::sqlite3_malloc64(size_u64).cast::<u8>();
+        if ptr.is_null() {
+            anyhow::bail!("out of memory allocating SQLite snapshot buffer");
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        rusqlite::ffi::sqlite3_deserialize(
+            conn.handle(),
+            c"main".as_ptr(),
+            ptr,
+            size_i64,
+            size_i64,
+            rusqlite::ffi::SQLITE_DESERIALIZE_FREEONCLOSE
+                | rusqlite::ffi::SQLITE_DESERIALIZE_READONLY,
+        )
+    };
+    anyhow::ensure!(
+        rc == rusqlite::ffi::SQLITE_OK,
+        "sqlite3_deserialize failed with code {rc}"
+    );
+    let _: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Ok(conn)
+}
+
+fn open_readonly_probe(
+    target: &Path,
+    flags: OpenFlags,
+    timeout: std::time::Duration,
+) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(target, flags)?;
+    conn.busy_timeout(timeout)?;
+    let _: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Ok(conn)
+}
+
+fn sqlite_readonly_uri(path: &Path, query: &str) -> Result<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let raw = abs
+        .to_str()
+        .with_context(|| format!("non-UTF-8 database path {}", path.display()))?;
+    let mut uri = String::with_capacity(raw.len() + query.len() + 16);
+    uri.push_str("file:");
+    let body = if raw.starts_with('/') {
+        uri.push('/');
+        raw.trim_start_matches('/')
+    } else {
+        raw
+    };
+    for ch in body.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            _ => uri.push(ch),
+        }
+    }
+    uri.push('?');
+    uri.push_str(query);
+    Ok(uri)
 }
 
 pub fn open_at(path: &Path) -> Result<Connection> {
@@ -443,7 +939,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Crash {
     pub id: i64,
     pub time: i64,
@@ -502,12 +998,38 @@ pub fn get_crash(conn: &Connection, id: i64) -> Result<Option<Crash>> {
         .optional()?)
 }
 
-pub fn recent_crashes(conn: &Connection, limit: u32) -> Result<Vec<Crash>> {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrashFilter<'a> {
+    pub limit: u32,
+    pub program: Option<&'a str>,
+    pub source: Option<Source>,
+}
+
+pub fn query_crashes(conn: &Connection, filter: &CrashFilter<'_>) -> Result<Vec<Crash>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {CRASH_COLS} FROM crashes ORDER BY time DESC, id DESC LIMIT ?1"
+        "SELECT {CRASH_COLS} FROM crashes
+         WHERE (?1 IS NULL OR program = ?1)
+           AND (?2 IS NULL OR source = ?2)
+         ORDER BY time DESC, id DESC
+         LIMIT ?3"
     ))?;
-    let rows = stmt.query_map([limit], row_to_crash)?;
+    let rows = stmt.query_map(
+        params![filter.program, filter.source, filter.limit],
+        row_to_crash,
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[allow(dead_code)]
+pub fn recent_crashes(conn: &Connection, limit: u32) -> Result<Vec<Crash>> {
+    query_crashes(
+        conn,
+        &CrashFilter {
+            limit,
+            program: None,
+            source: None,
+        },
+    )
 }
 
 pub fn insert_diagnosis(
@@ -523,7 +1045,7 @@ pub fn insert_diagnosis(
     Ok(conn.last_insert_rowid())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DiagnosisRow {
     pub agent: String,
     pub summary: Option<String>,
@@ -627,6 +1149,32 @@ pub fn get_diagnosis(conn: &Connection, crash_id: i64) -> Result<Option<Diagnosi
         .optional()?)
 }
 
+/// Resolve a single coherent diagnosis revision for a crash.
+///
+/// When the database has a diagnosis row, that row is authoritative: only its
+/// stored `json` is parsed, so a newer row (including a `launched`,
+/// `agent-failed`, or `invalid-result` row) never inherits fields from an older
+/// or unimported `bundles/<id>/diagnosis.json`. Only when no database row exists
+/// does this fall back to parsing `bundles/<id>/diagnosis.json`.
+pub(crate) fn resolve_diagnosis(
+    row: Option<DiagnosisRow>,
+    bundle_dir: &Path,
+) -> (Option<DiagnosisRow>, Option<serde_json::Value>) {
+    if let Some(row) = row {
+        let parsed = row
+            .json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(serde_json::Value::is_object);
+        return (Some(row), parsed);
+    }
+    let parsed = std::fs::read_to_string(bundle_dir.join("diagnosis.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .filter(serde_json::Value::is_object);
+    (None, parsed)
+}
+
 pub fn crash_recurrence(
     conn: &Connection,
     crash: &Crash,
@@ -642,7 +1190,7 @@ pub fn crash_recurrence(
     Ok((count.max(0) as u64, first, last))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PatchRow {
     pub id: String,
     pub package: String,
@@ -651,6 +1199,22 @@ pub struct PatchRow {
     pub created: i64,
     pub order: i64,
     pub crash_id: Option<i64>,
+}
+
+const PATCH_COLS: &str = "id, package, kind, status, created, crash_id, patch_order";
+const PATCH_ORDER_BY: &str =
+    "package, CASE WHEN kind = 'override' THEN 0 ELSE 1 END, patch_order, created, id";
+
+fn row_to_patch(r: &rusqlite::Row) -> rusqlite::Result<PatchRow> {
+    Ok(PatchRow {
+        id: r.get(0)?,
+        package: r.get(1)?,
+        kind: r.get(2)?,
+        status: r.get(3)?,
+        created: r.get(4)?,
+        crash_id: r.get(5)?,
+        order: r.get(6)?,
+    })
 }
 
 pub fn upsert_patch(conn: &Connection, p: &PatchRow) -> Result<()> {
@@ -672,41 +1236,46 @@ pub fn set_patch_status(conn: &Connection, id: &str, status: PatchStatus) -> Res
     Ok(())
 }
 
+pub fn delete_patch(conn: &mut Connection, id: &str) -> Result<bool> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM patch_events WHERE patch_id = ?1", [id])?;
+    let deleted = tx.execute("DELETE FROM patches WHERE id = ?1", [id])?;
+    tx.commit()?;
+    Ok(deleted > 0)
+}
+
 pub fn get_patch(conn: &Connection, id: &str) -> Result<Option<PatchRow>> {
     Ok(conn
         .query_row(
-            "SELECT id, package, kind, status, created, crash_id, patch_order FROM patches WHERE id = ?1",
+            &format!("SELECT {PATCH_COLS} FROM patches WHERE id = ?1"),
             [id],
-            |r| {
-                Ok(PatchRow {
-                    id: r.get(0)?,
-                    package: r.get(1)?,
-                    kind: r.get(2)?,
-                    status: r.get(3)?,
-                    created: r.get(4)?,
-                    crash_id: r.get(5)?,
-                    order: r.get(6)?,
-                })
-            },
+            row_to_patch,
         )
         .optional()?)
 }
 
 pub fn list_patches(conn: &Connection) -> Result<Vec<PatchRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, package, kind, status, created, crash_id, patch_order FROM patches ORDER BY package, CASE WHEN kind = 'override' THEN 0 ELSE 1 END, patch_order, created, id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(PatchRow {
-            id: r.get(0)?,
-            package: r.get(1)?,
-            kind: r.get(2)?,
-            status: r.get(3)?,
-            created: r.get(4)?,
-            crash_id: r.get(5)?,
-            order: r.get(6)?,
-        })
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PATCH_COLS} FROM patches ORDER BY {PATCH_ORDER_BY}"
+    ))?;
+    let rows = stmt.query_map([], row_to_patch)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn patches_for_crash(conn: &Connection, crash_id: i64) -> Result<Vec<PatchRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PATCH_COLS} FROM patches WHERE crash_id = ?1 ORDER BY {PATCH_ORDER_BY}"
+    ))?;
+    let rows = stmt.query_map([crash_id], row_to_patch)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn active_patches_for_package(conn: &Connection, package: &str) -> Result<Vec<PatchRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PATCH_COLS} FROM patches WHERE package = ?1 AND status = ?2 ORDER BY {PATCH_ORDER_BY}"
+    ))?;
+    let rows = stmt.query_map(params![package, PatchStatus::Active], row_to_patch)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -724,7 +1293,7 @@ pub fn add_patch_event(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PatchEvent {
     pub version: Option<String>,
     pub action: PatchAction,
@@ -747,17 +1316,122 @@ pub fn patch_events(conn: &Connection, patch_id: &str) -> Result<Vec<PatchEvent>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn print_crashes(limit: u32) -> Result<()> {
-    let conn = open()?;
-    let crashes = recent_crashes(&conn, limit)?;
+pub fn latest_apply_events(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, PatchEvent>> {
     let mut stmt = conn.prepare(
-        "SELECT c.id, g.count FROM crashes c JOIN crash_groups g ON g.id = c.group_id
-         ORDER BY c.time DESC, c.id DESC LIMIT ?1",
+        "SELECT patch_id, version, action, time, detail
+         FROM (
+             SELECT patch_id, version, action, time, detail,
+                    ROW_NUMBER() OVER (PARTITION BY patch_id ORDER BY time DESC, id DESC) AS rn
+             FROM patch_events
+             WHERE action IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         )
+         WHERE rn = 1",
     )?;
-    let group_counts = stmt
-        .query_map([limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-    if crashes.is_empty() {
+    let rows = stmt.query_map(
+        params![
+            PatchAction::Applied,
+            PatchAction::AlreadyApplied,
+            PatchAction::NeedsRebase,
+            PatchAction::SkippedDisabled,
+            PatchAction::TargetMissing,
+            PatchAction::UpdateRemoved,
+            PatchAction::UpdateConflict,
+            PatchAction::Failed,
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                PatchEvent {
+                    version: r.get(1)?,
+                    action: r.get(2)?,
+                    time: r.get(3)?,
+                    detail: r.get(4)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+const CRASH_COLS_ALIASED: &str = "c.id, c.time, c.source, c.program, c.exe, c.pid, c.signal, c.exit_code, c.package, c.version, c.bundle_path, c.details";
+
+fn query_crashes_with_group_counts(
+    conn: &Connection,
+    filter: &CrashFilter<'_>,
+) -> Result<Vec<(Crash, i64)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CRASH_COLS_ALIASED}, COALESCE(g.count, 1)
+         FROM crashes c
+         LEFT JOIN crash_groups g ON g.id = c.group_id
+         WHERE (?1 IS NULL OR c.program = ?1)
+           AND (?2 IS NULL OR c.source = ?2)
+         ORDER BY c.time DESC, c.id DESC
+         LIMIT ?3"
+    ))?;
+    let rows = stmt.query_map(params![filter.program, filter.source, filter.limit], |r| {
+        Ok((row_to_crash(r)?, r.get::<_, i64>(12)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Sanitized summary struct for `mend crashes --json`. Explicitly omits raw
+/// `Crash.details` (which may contain credential-bearing `MESSAGE` or
+/// `COREDUMP_CMDLINE` journal evidence) and scrubs all exposed text fields.
+#[derive(Debug, Clone, Serialize)]
+struct CrashListEntry {
+    id: i64,
+    time: i64,
+    source: Source,
+    program: String,
+    exe: Option<String>,
+    pid: Option<i64>,
+    signal: Option<String>,
+    exit_code: Option<i64>,
+    package: Option<String>,
+    version: Option<String>,
+    bundle_path: Option<String>,
+}
+
+impl CrashListEntry {
+    fn from_crash(crash: Crash) -> Self {
+        use crate::agent::redact::redact;
+        Self {
+            id: crash.id,
+            time: crash.time,
+            source: crash.source,
+            program: redact(&crash.program),
+            exe: crash.exe.map(|s| redact(&s)),
+            pid: crash.pid,
+            signal: crash.signal.map(|s| redact(&s)),
+            exit_code: crash.exit_code,
+            package: crash.package.map(|s| redact(&s)),
+            version: crash.version.map(|s| redact(&s)),
+            bundle_path: crash.bundle_path.map(|s| redact(&s)),
+        }
+    }
+}
+
+fn format_crashes_json(crashes: impl IntoIterator<Item = Crash>) -> Result<String> {
+    let entries: Vec<CrashListEntry> = crashes
+        .into_iter()
+        .map(CrashListEntry::from_crash)
+        .collect();
+    Ok(serde_json::to_string_pretty(&entries)?)
+}
+
+pub fn print_crashes_filtered(filter: &CrashFilter<'_>, grouped: bool, json: bool) -> Result<()> {
+    if grouped {
+        return print_groups(filter.limit, None, filter.program, filter.source, json);
+    }
+    let conn = open()?;
+    let rows = query_crashes_with_group_counts(&conn, filter)?;
+    if json {
+        println!("{}", format_crashes_json(rows.into_iter().map(|(c, _)| c))?);
+        return Ok(());
+    }
+    if rows.is_empty() {
         println!("No crashes recorded.");
         return Ok(());
     }
@@ -765,7 +1439,7 @@ pub fn print_crashes(limit: u32) -> Result<()> {
         "{:>5}  {:<20}  {:<9}  {:<24}  {:<10}  {:<6}  PACKAGE",
         "ID", "TIME", "SOURCE", "PROGRAM", "REASON", "GROUP"
     );
-    for c in crashes {
+    for (c, group_count) in rows {
         let reason = c
             .signal
             .clone()
@@ -783,7 +1457,7 @@ pub fn print_crashes(limit: u32) -> Result<()> {
             c.source,
             truncate(&c.program, 24),
             reason,
-            format!("×{}", group_counts.get(&c.id).copied().unwrap_or(1)),
+            format!("×{group_count}"),
             pkg
         );
     }
@@ -935,5 +1609,1154 @@ mod tests {
             .unwrap();
         assert_eq!(order, 17);
         assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn list_groups_filters_orders_and_hides_empty_by_default() {
+        use crate::signature::{Frame, Input, compute};
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("t.db")).unwrap();
+
+        let sig_a = compute(&Input {
+            source: Source::Coredump,
+            target: "/usr/bin/alpha",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        let sig_b = compute(&Input {
+            source: Source::Oom,
+            target: "/usr/bin/beta",
+            reason: Some("SIGKILL"),
+            frames: &[],
+        });
+        let sig_c = compute(&Input {
+            source: Source::Coredump,
+            target: "/usr/bin/gamma",
+            reason: Some("SIGABRT"),
+            frames: &[],
+        });
+
+        let mut crash_a = Crash {
+            time: 100,
+            source: Source::Coredump,
+            program: "alpha".into(),
+            ..Default::default()
+        };
+        let (crash_a_id, group_a) = record_crash(&mut conn, &crash_a, &sig_a).unwrap();
+        assert_eq!(group_a.status, "open");
+        crash_a.id = crash_a_id;
+
+        let crash_b = Crash {
+            time: 200,
+            source: Source::Oom,
+            program: "beta".into(),
+            ..Default::default()
+        };
+        let (_, group_b) = record_crash(&mut conn, &crash_b, &sig_b).unwrap();
+
+        let crash_c = Crash {
+            time: 200,
+            source: Source::Coredump,
+            program: "gamma".into(),
+            ..Default::default()
+        };
+        let (_, group_c) = record_crash(&mut conn, &crash_c, &sig_c).unwrap();
+
+        // Regroup alpha's only crash into a fine group so coarse group_a has count = 0.
+        let fine_a = compute(&Input {
+            source: Source::Coredump,
+            target: "/usr/bin/alpha",
+            reason: Some("SIGSEGV"),
+            frames: &[Frame {
+                function: Some("boom".into()),
+                ..Frame::default()
+            }],
+        });
+        let fine_group_a = regroup_crash(&mut conn, &crash_a, &fine_a).unwrap();
+        assert_eq!(get_group(&conn, group_a.id).unwrap().unwrap().count, 0);
+
+        // Default list excludes count == 0 groups and orders by last_seen DESC, id DESC.
+        let all = list_groups(&conn, 10, None, None, None).unwrap();
+        let ids: Vec<i64> = all.iter().map(|g| g.id).collect();
+        assert_eq!(ids, vec![group_c.id, group_b.id, fine_group_a]);
+
+        // Limit is respected.
+        let limited = list_groups(&conn, 2, None, None, None).unwrap();
+        assert_eq!(
+            limited.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![group_c.id, group_b.id]
+        );
+
+        // Program filter works.
+        let beta_only = list_groups(&conn, 10, None, Some("beta"), None).unwrap();
+        assert_eq!(beta_only.len(), 1);
+        assert_eq!(beta_only[0].id, group_b.id);
+        assert_eq!(beta_only[0].source, Source::Oom);
+
+        // Source filter works alone and combined with program filter.
+        let oom_only = list_groups(&conn, 10, None, None, Some(Source::Oom)).unwrap();
+        assert_eq!(oom_only.len(), 1);
+        assert_eq!(oom_only[0].id, group_b.id);
+
+        let coredump_only = list_groups(&conn, 10, None, None, Some(Source::Coredump)).unwrap();
+        assert_eq!(
+            coredump_only.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![group_c.id, fine_group_a]
+        );
+
+        let gamma_coredump =
+            list_groups(&conn, 10, None, Some("gamma"), Some(Source::Coredump)).unwrap();
+        assert_eq!(gamma_coredump.len(), 1);
+        assert_eq!(gamma_coredump[0].id, group_c.id);
+
+        let beta_coredump =
+            list_groups(&conn, 10, None, Some("beta"), Some(Source::Coredump)).unwrap();
+        assert!(beta_coredump.is_empty());
+
+        // Explicit status filter includes count == 0 groups matching that status.
+        assert!(set_group_status(&conn, group_a.id, "muted").unwrap());
+        let muted = list_groups(&conn, 10, Some("muted"), None, None).unwrap();
+        assert_eq!(muted.len(), 1);
+        assert_eq!(muted[0].id, group_a.id);
+        assert_eq!(muted[0].count, 0);
+        assert_eq!(muted[0].status, "muted");
+
+        // get_group returns None for missing IDs.
+        assert!(get_group(&conn, 99999).unwrap().is_none());
+    }
+
+    #[test]
+    fn set_group_status_validates_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("t.db")).unwrap();
+        let sig = crate::signature::compute(&crate::signature::Input {
+            source: Source::Coredump,
+            target: "/usr/bin/app",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        let crash = Crash {
+            time: 50,
+            source: Source::Coredump,
+            program: "app".into(),
+            ..Default::default()
+        };
+        let (_, group) = record_crash(&mut conn, &crash, &sig).unwrap();
+        assert_eq!(group.status, "open");
+
+        for valid in ["muted", "resolved", "open"] {
+            assert!(set_group_status(&conn, group.id, valid).unwrap());
+            assert_eq!(get_group(&conn, group.id).unwrap().unwrap().status, valid);
+        }
+
+        // Muted status is returned by subsequent record_crash calls.
+        assert!(set_group_status(&conn, group.id, "muted").unwrap());
+        let (_, again) = record_crash(&mut conn, &crash, &sig).unwrap();
+        assert_eq!(again.id, group.id);
+        assert_eq!(again.status, "muted");
+
+        // Non-existent id returns false.
+        assert!(!set_group_status(&conn, 99999, "resolved").unwrap());
+
+        // Invalid status is rejected.
+        assert!(set_group_status(&conn, group.id, "closed").is_err());
+        assert!(set_group_status(&conn, group.id, "").is_err());
+    }
+
+    #[test]
+    fn query_crashes_filters_by_program_source_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_at(&dir.path().join("t.db")).unwrap();
+
+        let id1 = insert_crash(
+            &conn,
+            &Crash {
+                time: 10,
+                source: Source::Coredump,
+                program: "alpha".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id2 = insert_crash(
+            &conn,
+            &Crash {
+                time: 20,
+                source: Source::Oom,
+                program: "alpha".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id3 = insert_crash(
+            &conn,
+            &Crash {
+                time: 20,
+                source: Source::Coredump,
+                program: "beta".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id4 = insert_crash(
+            &conn,
+            &Crash {
+                time: 30,
+                source: Source::Coredump,
+                program: "alpha".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let all = query_crashes(
+            &conn,
+            &CrashFilter {
+                limit: 10,
+                program: None,
+                source: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            all.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id4, id3, id2, id1]
+        );
+        assert_eq!(
+            recent_crashes(&conn, 10)
+                .unwrap()
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![id4, id3, id2, id1]
+        );
+
+        let alpha = query_crashes(
+            &conn,
+            &CrashFilter {
+                limit: 10,
+                program: Some("alpha"),
+                source: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            alpha.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id4, id2, id1]
+        );
+
+        let coredumps = query_crashes(
+            &conn,
+            &CrashFilter {
+                limit: 10,
+                program: None,
+                source: Some(Source::Coredump),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            coredumps.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id4, id3, id1]
+        );
+
+        let alpha_coredump_top1 = query_crashes(
+            &conn,
+            &CrashFilter {
+                limit: 1,
+                program: Some("alpha"),
+                source: Some(Source::Coredump),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            alpha_coredump_top1.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id4]
+        );
+    }
+
+    #[test]
+    fn delete_patch_removes_patch_and_events_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("t.db")).unwrap();
+
+        for id in ["pkg/a", "pkg/b"] {
+            upsert_patch(
+                &conn,
+                &PatchRow {
+                    id: id.into(),
+                    package: "pkg".into(),
+                    kind: PatchKind::File,
+                    status: PatchStatus::Active,
+                    created: 1,
+                    order: 1,
+                    crash_id: None,
+                },
+            )
+            .unwrap();
+            add_patch_event(&conn, id, Some("1.0"), PatchAction::Created, None).unwrap();
+            add_patch_event(&conn, id, Some("1.0"), PatchAction::Applied, None).unwrap();
+        }
+
+        assert!(delete_patch(&mut conn, "pkg/a").unwrap());
+        assert!(!delete_patch(&mut conn, "pkg/a").unwrap());
+        assert!(!delete_patch(&mut conn, "pkg/missing").unwrap());
+
+        assert!(get_patch(&conn, "pkg/a").unwrap().is_none());
+        assert!(patch_events(&conn, "pkg/a").unwrap().is_empty());
+
+        // Sibling patch and its events are untouched.
+        assert!(get_patch(&conn, "pkg/b").unwrap().is_some());
+        assert_eq!(patch_events(&conn, "pkg/b").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn latest_apply_events_picks_newest_apply_action_per_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_at(&dir.path().join("t.db")).unwrap();
+
+        for id in ["pkg/one", "pkg/two", "pkg/created-only"] {
+            upsert_patch(
+                &conn,
+                &PatchRow {
+                    id: id.into(),
+                    package: "pkg".into(),
+                    kind: PatchKind::File,
+                    status: PatchStatus::Active,
+                    created: 1,
+                    order: 1,
+                    crash_id: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let insert_ev = |patch_id: &str,
+                         version: Option<&str>,
+                         action: PatchAction,
+                         time: i64,
+                         detail: Option<&str>| {
+            conn.execute(
+                "INSERT INTO patch_events (patch_id, version, action, time, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![patch_id, version, action, time, detail],
+            )
+            .unwrap();
+        };
+
+        // pkg/one: two apply events at the same timestamp (tie-broken by id DESC),
+        // followed by a later non-apply event (Disabled) which must be ignored.
+        insert_ev("pkg/one", Some("1.0"), PatchAction::Created, 10, None);
+        insert_ev(
+            "pkg/one",
+            Some("1.0"),
+            PatchAction::Applied,
+            20,
+            Some("first"),
+        );
+        insert_ev(
+            "pkg/one",
+            Some("1.0"),
+            PatchAction::AlreadyApplied,
+            20,
+            Some("second"),
+        );
+        insert_ev("pkg/one", Some("1.0"), PatchAction::Disabled, 30, None);
+
+        // pkg/two: older Failed replaced by newer UpdateConflict, then Rebased (non-apply).
+        insert_ev(
+            "pkg/two",
+            Some("1.0"),
+            PatchAction::Failed,
+            15,
+            Some("boom"),
+        );
+        insert_ev(
+            "pkg/two",
+            Some("2.0"),
+            PatchAction::UpdateConflict,
+            25,
+            Some("conflict"),
+        );
+        insert_ev("pkg/two", Some("2.0"), PatchAction::Rebased, 40, None);
+
+        // pkg/created-only: only non-apply events -> absent from map.
+        insert_ev(
+            "pkg/created-only",
+            Some("1.0"),
+            PatchAction::Created,
+            10,
+            None,
+        );
+        insert_ev(
+            "pkg/created-only",
+            Some("1.0"),
+            PatchAction::Enabled,
+            20,
+            None,
+        );
+        insert_ev(
+            "pkg/created-only",
+            Some("1.0"),
+            PatchAction::RolledBack,
+            30,
+            None,
+        );
+
+        let latest = latest_apply_events(&conn).unwrap();
+        assert_eq!(latest.len(), 2);
+
+        let one = &latest["pkg/one"];
+        assert_eq!(one.action, PatchAction::AlreadyApplied);
+        assert_eq!(one.time, 20);
+        assert_eq!(one.detail.as_deref(), Some("second"));
+
+        let two = &latest["pkg/two"];
+        assert_eq!(two.action, PatchAction::UpdateConflict);
+        assert_eq!(two.version.as_deref(), Some("2.0"));
+        assert_eq!(two.time, 25);
+        assert_eq!(two.detail.as_deref(), Some("conflict"));
+
+        assert!(!latest.contains_key("pkg/created-only"));
+
+        // Verify the remaining apply-related actions are also matched.
+        for (idx, action) in [
+            PatchAction::NeedsRebase,
+            PatchAction::SkippedDisabled,
+            PatchAction::TargetMissing,
+            PatchAction::UpdateRemoved,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("pkg/extra-{idx}");
+            upsert_patch(
+                &conn,
+                &PatchRow {
+                    id: id.clone(),
+                    package: "pkg".into(),
+                    kind: PatchKind::File,
+                    status: PatchStatus::Active,
+                    created: 1,
+                    order: 1,
+                    crash_id: None,
+                },
+            )
+            .unwrap();
+            insert_ev(&id, Some("1.0"), action, 50, None);
+            let map = latest_apply_events(&conn).unwrap();
+            assert_eq!(map[&id].action, action);
+        }
+    }
+
+    #[test]
+    fn patches_for_crash_and_active_patches_for_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_at(&dir.path().join("t.db")).unwrap();
+
+        let c1 = insert_crash(
+            &conn,
+            &Crash {
+                time: 10,
+                source: Source::Coredump,
+                program: "app".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c2 = insert_crash(
+            &conn,
+            &Crash {
+                time: 20,
+                source: Source::Coredump,
+                program: "app".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let patches = [
+            PatchRow {
+                id: "app/file-late".into(),
+                package: "app".into(),
+                kind: PatchKind::File,
+                status: PatchStatus::Active,
+                created: 2,
+                order: 20,
+                crash_id: Some(c1),
+            },
+            PatchRow {
+                id: "app/ovr".into(),
+                package: "app".into(),
+                kind: PatchKind::Override,
+                status: PatchStatus::Active,
+                created: 3,
+                order: 30,
+                crash_id: Some(c1),
+            },
+            PatchRow {
+                id: "app/disabled".into(),
+                package: "app".into(),
+                kind: PatchKind::File,
+                status: PatchStatus::Disabled,
+                created: 1,
+                order: 5,
+                crash_id: Some(c1),
+            },
+            PatchRow {
+                id: "app/other-crash".into(),
+                package: "app".into(),
+                kind: PatchKind::File,
+                status: PatchStatus::NeedsRebase,
+                created: 4,
+                order: 10,
+                crash_id: Some(c2),
+            },
+            PatchRow {
+                id: "other/active".into(),
+                package: "other".into(),
+                kind: PatchKind::File,
+                status: PatchStatus::Active,
+                created: 5,
+                order: 1,
+                crash_id: None,
+            },
+        ];
+        for p in &patches {
+            upsert_patch(&conn, p).unwrap();
+        }
+
+        // patches_for_crash returns all patches linked to c1 regardless of status, in canonical order.
+        let for_c1 = patches_for_crash(&conn, c1).unwrap();
+        assert_eq!(
+            for_c1.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["app/ovr", "app/disabled", "app/file-late"]
+        );
+
+        let for_c2 = patches_for_crash(&conn, c2).unwrap();
+        assert_eq!(
+            for_c2.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["app/other-crash"]
+        );
+
+        // active_patches_for_package returns only Active patches for "app", override before file.
+        let active = active_patches_for_package(&conn, "app").unwrap();
+        assert_eq!(
+            active.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["app/ovr", "app/file-late"]
+        );
+    }
+
+    #[test]
+    fn serialize_types_to_json() {
+        for source in Source::ALL {
+            assert_eq!(
+                serde_json::to_string(&source).unwrap(),
+                format!("\"{}\"", source.as_str())
+            );
+        }
+
+        let crash = Crash {
+            id: 1,
+            time: 100,
+            source: Source::Crashpad,
+            program: "app".into(),
+            ..Default::default()
+        };
+        let crash_json = serde_json::to_value(&crash).unwrap();
+        assert_eq!(crash_json["source"], "crashpad");
+        assert_eq!(crash_json["program"], "app");
+
+        let diag = DiagnosisRow {
+            agent: "claude".into(),
+            summary: Some("null deref".into()),
+            outcome: Some("fixed".into()),
+            status: Some("ok".into()),
+            confidence: Some(0.9),
+            classification: Some("bug".into()),
+            fix_level: Some("file".into()),
+            json: None,
+        };
+        assert_eq!(serde_json::to_value(&diag).unwrap()["agent"], "claude");
+
+        let patch = PatchRow {
+            id: "app/fix".into(),
+            package: "app".into(),
+            kind: PatchKind::File,
+            status: PatchStatus::NeedsRebase,
+            created: 10,
+            order: 10,
+            crash_id: Some(1),
+        };
+        let patch_json = serde_json::to_value(&patch).unwrap();
+        assert_eq!(patch_json["kind"], "file");
+        assert_eq!(patch_json["status"], "needs-rebase");
+
+        let event = PatchEvent {
+            version: Some("1.0".into()),
+            action: PatchAction::AlreadyApplied,
+            time: 20,
+            detail: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["action"],
+            "already-applied"
+        );
+
+        let group = CrashGroupRow {
+            id: 2,
+            signature: "sig".into(),
+            summary: "sum".into(),
+            quality: "Coarse".into(),
+            source: Source::Oomd,
+            program: "app".into(),
+            first_seen: 10,
+            last_seen: 20,
+            count: 3,
+            last_notified: None,
+            last_notified_version: None,
+            status: "open".into(),
+        };
+        let group_json = serde_json::to_value(&group).unwrap();
+        assert_eq!(group_json["source"], "oomd");
+        assert_eq!(group_json["status"], "open");
+    }
+
+    #[test]
+    fn open_readonly_at_missing_db_does_not_create_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("missing/subdir");
+        let db_file = nested.join("mend.db");
+
+        let conn = open_readonly_at(&db_file).unwrap();
+        assert!(conn.is_none());
+        assert!(!db_file.exists());
+        assert!(!nested.exists());
+    }
+
+    #[test]
+    fn open_readonly_at_reads_without_mutating_or_migrating() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Legacy v1 DB: open_readonly_at must NOT run migrations or enable WAL.
+        let legacy_path = dir.path().join("legacy.db");
+        {
+            let legacy = Connection::open(&legacy_path).unwrap();
+            legacy.execute_batch(SCHEMA_V1).unwrap();
+            legacy.pragma_update(None, "user_version", 1).unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO crashes (time, source, program) VALUES (42, 'coredump', 'legacy-app')",
+                    [],
+                )
+                .unwrap();
+        }
+        let before_bytes = std::fs::read(&legacy_path).unwrap();
+        {
+            let ro = open_readonly_at(&legacy_path).unwrap().unwrap();
+            let version: i64 = ro
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            let mode: String = ro
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 1);
+            assert_ne!(mode.to_ascii_lowercase(), "wal");
+            assert_eq!(get_crash(&ro, 1).unwrap().unwrap().program, "legacy-app");
+            // Writes must be rejected on a read-only connection.
+            assert!(
+                ro.execute("DELETE FROM crashes", []).is_err(),
+                "read-only connection unexpectedly permitted write"
+            );
+        }
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), before_bytes);
+
+        // 2. WAL DB inside a read-only directory (no -shm creation possible): immutable fallback works.
+        let ro_dir = dir.path().join("ro_dir");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let wal_path = ro_dir.join("mend.db");
+        {
+            let conn = open_at(&wal_path).unwrap();
+            insert_crash(
+                &conn,
+                &Crash {
+                    time: 99,
+                    source: Source::Wrapper,
+                    program: "wal-app".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let wal_before = std::fs::read(&wal_path).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let read_result = (|| -> Result<Option<Crash>> {
+            let conn = open_readonly_at(&wal_path)?.expect("existing db should open");
+            get_crash(&conn, 1)
+        })();
+        // Restore permissions before asserting so TempDir cleanup always succeeds.
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let crash = read_result.unwrap().unwrap();
+        assert_eq!(crash.program, "wal-app");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+    }
+
+    #[test]
+    fn record_crash_out_of_order_timestamps_preserve_first_and_last_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("ooo.db")).unwrap();
+        let sig = crate::signature::compute(&crate::signature::Input {
+            source: Source::Coredump,
+            target: "/usr/bin/ooo",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+
+        let mut group_id = 0;
+        for ts in [200, 100, 150, 300, 50] {
+            let crash = Crash {
+                time: ts,
+                source: Source::Coredump,
+                program: "ooo".into(),
+                ..Default::default()
+            };
+            let (_, group) = record_crash(&mut conn, &crash, &sig).unwrap();
+            group_id = group.id;
+        }
+
+        let row = get_group(&conn, group_id).unwrap().unwrap();
+        assert_eq!(row.count, 5);
+        assert_eq!(row.first_seen, 50);
+        assert_eq!(row.last_seen, 300);
+        assert!(row.first_seen <= row.last_seen);
+    }
+
+    #[test]
+    fn query_crashes_with_group_counts_joins_in_single_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("join.db")).unwrap();
+        let sig = crate::signature::compute(&crate::signature::Input {
+            source: Source::Coredump,
+            target: "/usr/bin/app",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        let grouped_crash = Crash {
+            time: 100,
+            source: Source::Coredump,
+            program: "app".into(),
+            ..Default::default()
+        };
+        let (id1, _) = record_crash(&mut conn, &grouped_crash, &sig).unwrap();
+        let (id2, _) = record_crash(
+            &mut conn,
+            &Crash {
+                time: 200,
+                ..grouped_crash
+            },
+            &sig,
+        )
+        .unwrap();
+        let ungrouped_id = insert_crash(
+            &conn,
+            &Crash {
+                time: 150,
+                source: Source::Wrapper,
+                program: "solo".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rows = query_crashes_with_group_counts(
+            &conn,
+            &CrashFilter {
+                limit: 10,
+                program: None,
+                source: None,
+            },
+        )
+        .unwrap();
+        let summary: Vec<(i64, i64)> = rows.into_iter().map(|(c, cnt)| (c.id, cnt)).collect();
+        assert_eq!(summary, vec![(id2, 2), (ungrouped_id, 1), (id1, 2)]);
+    }
+
+    #[test]
+    fn reopen_resolved_group_only_reopens_resolved_and_preserves_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("reopen.db")).unwrap();
+        let sig = crate::signature::compute(&crate::signature::Input {
+            source: Source::Coredump,
+            target: "/usr/bin/app",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        let crash = Crash {
+            time: 100,
+            source: Source::Coredump,
+            program: "app".into(),
+            ..Default::default()
+        };
+        let (_, group) = record_crash(&mut conn, &crash, &sig).unwrap();
+        assert_eq!(group.status, "open");
+
+        // Open group -> returns false and stays open.
+        assert!(!reopen_resolved_group(&conn, group.id).unwrap());
+        assert_eq!(get_group(&conn, group.id).unwrap().unwrap().status, "open");
+
+        // Muted group -> returns false and MUST NOT overwrite muted status.
+        assert!(set_group_status(&conn, group.id, "muted").unwrap());
+        assert!(!reopen_resolved_group(&conn, group.id).unwrap());
+        assert_eq!(get_group(&conn, group.id).unwrap().unwrap().status, "muted");
+
+        // Resolved group -> returns true and transitions to open.
+        assert!(set_group_status(&conn, group.id, "resolved").unwrap());
+        assert!(reopen_resolved_group(&conn, group.id).unwrap());
+        assert_eq!(get_group(&conn, group.id).unwrap().unwrap().status, "open");
+
+        // Non-existent group -> returns false.
+        assert!(!reopen_resolved_group(&conn, 999_999).unwrap());
+    }
+
+    #[test]
+    fn open_readonly_at_distinguishes_inaccessible_from_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file returns Ok(None).
+        assert!(
+            open_readonly_at(&dir.path().join("nope/mend.db"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Directory at DB path returns an error instead of Ok(None).
+        let dir_as_db = dir.path().join("not-a-file");
+        std::fs::create_dir_all(&dir_as_db).unwrap();
+        assert!(open_readonly_at(&dir_as_db).is_err());
+
+        // Parent path component is a regular file (ENOTDIR) -> returns Err, not Ok(None).
+        let blocking_file = dir.path().join("regular-file");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        assert!(open_readonly_at(&blocking_file.join("mend.db")).is_err());
+
+        // Inaccessible parent directory (EACCES) -> returns Err, not Ok(None).
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = dir.path().join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            let db_file = locked.join("mend.db");
+            drop(open_at(&db_file).unwrap());
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = open_readonly_at(&db_file);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                res.is_err(),
+                "inaccessible DB must return Err, not Ok(None)"
+            );
+        }
+    }
+
+    #[test]
+    fn open_readonly_at_clean_wal_creates_no_sidecars_in_writable_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mend.db");
+        {
+            let conn = open_at(&db_path).unwrap();
+            insert_crash(
+                &conn,
+                &Crash {
+                    time: 123,
+                    source: Source::Wrapper,
+                    program: "clean-wal".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+
+        let before_bytes = std::fs::read(&db_path).unwrap();
+        let ro = open_readonly_at(&db_path)
+            .unwrap()
+            .expect("clean WAL DB should open read-only");
+        assert_eq!(get_crash(&ro, 1).unwrap().unwrap().program, "clean-wal");
+        assert!(
+            ro.execute("DELETE FROM crashes", []).is_err(),
+            "read-only snapshot must reject writes"
+        );
+        assert!(
+            !sidecar_path(&db_path, "-wal").exists(),
+            "read-only open must not create -wal sidecar"
+        );
+        assert!(
+            !sidecar_path(&db_path, "-shm").exists(),
+            "read-only open must not create -shm sidecar"
+        );
+        drop(ro);
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+        assert_eq!(std::fs::read(&db_path).unwrap(), before_bytes);
+    }
+
+    #[test]
+    fn open_readonly_at_live_wal_reads_uncheckpointed_and_refuses_immutable_on_sidecar_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("live.db");
+        let writer = open_at(&db_path).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        insert_crash(
+            &writer,
+            &Crash {
+                time: 500,
+                source: Source::Coredump,
+                program: "uncheckpointed-app".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Live WAL DB with both -wal and -shm present opens cleanly and sees WAL rows.
+        assert!(sidecar_path(&db_path, "-wal").is_file());
+        assert!(sidecar_path(&db_path, "-shm").is_file());
+        {
+            let ro = open_readonly_at(&db_path)
+                .unwrap()
+                .expect("live WAL DB should open read-only");
+            assert_eq!(
+                get_crash(&ro, 1).unwrap().unwrap().program,
+                "uncheckpointed-app"
+            );
+        }
+
+        // Simulate a DB snapshot carrying an uncheckpointed -wal file WITHOUT -shm:
+        // open_readonly_at must NOT fall back to immutable=1 (which would silently
+        // drop WAL frames) and must NOT create -shm on disk.
+        let wal_only_dir = dir.path().join("wal_only");
+        std::fs::create_dir_all(&wal_only_dir).unwrap();
+        let wal_only_db = wal_only_dir.join("mend.db");
+        std::fs::copy(&db_path, &wal_only_db).unwrap();
+        std::fs::copy(
+            sidecar_path(&db_path, "-wal"),
+            sidecar_path(&wal_only_db, "-wal"),
+        )
+        .unwrap();
+        drop(writer);
+
+        let err = open_readonly_at(&wal_only_db).unwrap_err();
+        assert!(
+            !sidecar_path(&wal_only_db, "-shm").exists(),
+            "must not create -shm sidecar on read-only open"
+        );
+        assert!(
+            err.to_string().contains("WAL") || err.to_string().contains("sidecar"),
+            "unexpected error: {err:#}"
+        );
+
+        // Unreadable -shm alongside -wal must return an error instead of falling back to immutable=1.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable_shm = sidecar_path(&wal_only_db, "-shm");
+            std::fs::write(&unreadable_shm, b"shm").unwrap();
+            std::fs::set_permissions(&unreadable_shm, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let res = open_readonly_at(&wal_only_db);
+            std::fs::set_permissions(&unreadable_shm, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(
+                res.is_err(),
+                "unreadable -shm must fail instead of falling back to immutable=1"
+            );
+        }
+
+        // Large live WAL DB in a writable dir (> limit) must refuse immutable=1.
+        let big_live_dir = dir.path().join("big_live");
+        std::fs::create_dir_all(&big_live_dir).unwrap();
+        let big_live_db = big_live_dir.join("mend.db");
+        drop(open_at(&big_live_db).unwrap());
+        let res = open_readonly_at_with_limit(&big_live_db, 100);
+        assert!(
+            res.is_err(),
+            "live writable WAL DB exceeding snapshot limit must not open immutable"
+        );
+        assert!(!sidecar_path(&big_live_db, "-wal").exists());
+        assert!(!sidecar_path(&big_live_db, "-shm").exists());
+
+        // Temporary write restrictions (0o444 file / 0o555 dir) are NOT proof of
+        // lifetime immutability: oversized WAL DBs must still fail safely instead
+        // of opening with immutable=1, while clean DBs within the snapshot limit
+        // continue opening via the in-memory snapshot path.
+        std::fs::set_permissions(&big_live_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&big_live_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let oversized_ro_res = open_readonly_at_with_limit(&big_live_db, 100);
+        let in_limit_ro_res = open_readonly_at(&big_live_db);
+        std::fs::set_permissions(&big_live_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&big_live_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            oversized_ro_res.is_err(),
+            "oversized WAL DB with read-only permissions must not open immutable"
+        );
+        assert!(
+            in_limit_ro_res.unwrap().is_some(),
+            "clean WAL DB within snapshot limit must still open read-only"
+        );
+        assert!(!sidecar_path(&big_live_db, "-wal").exists());
+        assert!(!sidecar_path(&big_live_db, "-shm").exists());
+    }
+
+    #[test]
+    fn open_readonly_at_symlink_reads_uncheckpointed_wal_from_target_sidecars() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+
+        let real_db = target_dir.join("mend.db");
+        let link_db = link_dir.join("mend-link.db");
+
+        let writer = open_at(&real_db).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        insert_crash(
+            &writer,
+            &Crash {
+                time: 777,
+                source: Source::Coredump,
+                program: "symlink-wal-app".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        symlink(&real_db, &link_db).unwrap();
+
+        assert!(sidecar_path(&real_db, "-wal").is_file());
+        assert!(sidecar_path(&real_db, "-shm").is_file());
+        assert!(!sidecar_path(&link_db, "-wal").exists());
+        assert!(!sidecar_path(&link_db, "-shm").exists());
+
+        let direct = open_readonly_at(&real_db)
+            .unwrap()
+            .expect("direct WAL DB should open read-only");
+        let linked = open_readonly_at(&link_db)
+            .unwrap()
+            .expect("symlinked WAL DB should open read-only");
+
+        let direct_row = get_crash(&direct, 1)
+            .unwrap()
+            .expect("direct reader must see uncheckpointed row");
+        let linked_row = get_crash(&linked, 1)
+            .unwrap()
+            .expect("symlink reader must see uncheckpointed row");
+        assert_eq!(linked_row.id, direct_row.id);
+        assert_eq!(linked_row.program, "symlink-wal-app");
+        assert_eq!(linked_row.program, direct_row.program);
+        assert!(!sidecar_path(&link_db, "-wal").exists());
+        assert!(!sidecar_path(&link_db, "-shm").exists());
+
+        drop(linked);
+        drop(direct);
+        drop(writer);
+    }
+
+    #[test]
+    fn format_crashes_json_omits_details_and_redacts_exposed_fields() {
+        let crash = Crash {
+            id: 7,
+            time: 1_700_000_000,
+            source: Source::Coredump,
+            program: "worker".into(),
+            exe: Some("/usr/bin/worker".into()),
+            pid: Some(42),
+            signal: Some("SIGSEGV".into()),
+            exit_code: None,
+            package: Some("worker-pkg".into()),
+            version: Some("1.0 password=exposedver".into()),
+            bundle_path: Some("/var/lib/coredump/core".into()),
+            details: Some(
+                r#"{"MESSAGE":"Authorization: Bearer secret_msg_token","COREDUMP_CMDLINE":"worker --api-key=supersecret123 https://u:hunter2@host"}"#
+                    .into(),
+            ),
+        };
+        let encoded = format_crashes_json([crash]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], 7);
+        assert_eq!(arr[0]["program"], "worker");
+        assert_eq!(arr[0]["source"], "coredump");
+        assert!(
+            arr[0].get("details").is_none(),
+            "details must be omitted from crash-list JSON: {encoded}"
+        );
+        for leaked in [
+            "secret_msg_token",
+            "supersecret123",
+            "hunter2",
+            "exposedver",
+            "COREDUMP_CMDLINE",
+        ] {
+            assert!(
+                !encoded.contains(leaked),
+                "unexpected secret/evidence {leaked:?} in:\n{encoded}"
+            );
+        }
+        assert!(arr[0]["version"].as_str().unwrap().contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolve_diagnosis_uses_db_row_precedence_and_ignores_stale_or_corrupt_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+
+        // 1. No DB row, valid bundle -> returns bundle JSON.
+        std::fs::write(
+            bundle.join("diagnosis.json"),
+            r#"{"schema_version":1,"summary":"from bundle"}"#,
+        )
+        .unwrap();
+        let (row, parsed) = resolve_diagnosis(None, &bundle);
+        assert!(row.is_none());
+        assert_eq!(parsed.unwrap()["summary"], "from bundle");
+
+        // 2. Launched DB row (json: None) + existing bundle -> does NOT inherit bundle JSON.
+        let launched = DiagnosisRow {
+            agent: "claude".into(),
+            summary: None,
+            outcome: Some("launched".into()),
+            status: None,
+            confidence: None,
+            classification: None,
+            fix_level: None,
+            json: None,
+        };
+        let (row, parsed) = resolve_diagnosis(Some(launched), &bundle);
+        assert_eq!(row.unwrap().outcome.as_deref(), Some("launched"));
+        assert!(parsed.is_none());
+
+        // 3. Completed DB row with valid row.json + corrupt bundle -> retains stored row.json.
+        std::fs::write(bundle.join("diagnosis.json"), "{corrupt").unwrap();
+        let completed = DiagnosisRow {
+            agent: "claude".into(),
+            summary: Some("stored summary".into()),
+            outcome: Some("diagnosed".into()),
+            status: Some("diagnosed".into()),
+            confidence: Some(0.9),
+            classification: Some("null_deref".into()),
+            fix_level: Some("file_patch".into()),
+            json: Some(r#"{"schema_version":1,"summary":"stored summary"}"#.into()),
+        };
+        let (row, parsed) = resolve_diagnosis(Some(completed), &bundle);
+        assert_eq!(row.unwrap().summary.as_deref(), Some("stored summary"));
+        assert_eq!(parsed.unwrap()["summary"], "stored summary");
+
+        // 4. No DB row, corrupt bundle -> returns (None, None).
+        let (row, parsed) = resolve_diagnosis(None, &bundle);
+        assert!(row.is_none());
+        assert!(parsed.is_none());
     }
 }

@@ -1,6 +1,5 @@
-use anyhow::{Context, Result, bail, ensure};
-use std::io;
-use std::path::PathBuf;
+use anyhow::{Result, bail, ensure};
+use std::path::{Path, PathBuf};
 
 pub fn run(args: &[String], launch_failure_seconds: u64) -> Result<i32> {
     let argv = if args.first().is_some_and(|arg| arg == "--") {
@@ -28,16 +27,7 @@ pub fn run(args: &[String], launch_failure_seconds: u64) -> Result<i32> {
 }
 
 fn data_applications() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("applications"))
-        .unwrap_or_else(|| {
-            if let Some(root) = std::env::var_os("MEND_HOME") {
-                return PathBuf::from(root).join("applications");
-            }
-            crate::paths::home_dir().join(".local/share/applications")
-        })
+    crate::patch::overrides::applications_dir()
 }
 
 pub(crate) fn desktop_dirs(user_applications: PathBuf) -> Vec<PathBuf> {
@@ -53,13 +43,9 @@ pub(crate) fn desktop_dirs(user_applications: PathBuf) -> Vec<PathBuf> {
         .collect()
 }
 
-fn find_desktop(id: &str) -> Result<(PathBuf, String)> {
-    let id = if id.ends_with(".desktop") {
-        id.to_owned()
-    } else {
-        format!("{id}.desktop")
-    };
-    for dir in desktop_dirs(data_applications()) {
+fn find_desktop_in(id: &str, dirs: &[PathBuf]) -> Result<(PathBuf, String)> {
+    let id = crate::patch::overrides::normalize_desktop_id(id)?;
+    for dir in dirs {
         let path = dir.join(&id);
         if let Ok(contents) = std::fs::read_to_string(&path) {
             return Ok((path, contents));
@@ -68,11 +54,124 @@ fn find_desktop(id: &str) -> Result<(PathBuf, String)> {
     bail!("desktop entry {id:?} not found")
 }
 
-fn desktop_exec(id: &str) -> Option<Vec<String>> {
-    let (_, text) = find_desktop(id).ok()?;
-    let exec = text.lines().find_map(|line| line.strip_prefix("Exec="))?;
+#[cfg(test)]
+fn find_desktop(id: &str) -> Result<(PathBuf, String)> {
+    find_desktop_in(id, &desktop_dirs(data_applications()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DesktopSection {
+    DesktopEntry,
+    DesktopAction,
+    Other,
+}
+
+/// If `raw_line` is a `[Group Header]` line, classify which desktop section it starts.
+pub(crate) fn parse_desktop_section(raw_line: &str) -> Option<DesktopSection> {
+    let line = raw_line.trim();
+    if line.starts_with('[') && line.ends_with(']') {
+        if line == "[Desktop Entry]" {
+            Some(DesktopSection::DesktopEntry)
+        } else if line.starts_with("[Desktop Action ") && line.len() > "[Desktop Action ]".len() {
+            Some(DesktopSection::DesktopAction)
+        } else {
+            Some(DesktopSection::Other)
+        }
+    } else {
+        None
+    }
+}
+
+/// Parse an `Exec` key-value line, matching optional spaces around `=`.
+pub(crate) fn parse_exec_line(raw_line: &str) -> Option<&str> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (key, val) = raw_line.split_once('=')?;
+    if key.trim() == "Exec" {
+        Some(val.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Return the `Exec` value from the `[Desktop Entry]` section, ignoring other sections.
+pub(crate) fn desktop_entry_exec(text: &str) -> Option<&str> {
+    let mut section = None;
+    for raw_line in text.lines() {
+        if let Some(next) = parse_desktop_section(raw_line) {
+            if section == Some(DesktopSection::DesktopEntry) {
+                return None;
+            }
+            section = Some(next);
+            continue;
+        }
+        if section == Some(DesktopSection::DesktopEntry)
+            && let Some(exec) = parse_exec_line(raw_line)
+        {
+            return Some(exec);
+        }
+    }
+    None
+}
+
+pub(crate) fn has_desktop_entry_capture_marker(text: &str) -> bool {
+    let mut section = None;
+    for raw_line in text.lines() {
+        if let Some(next) = parse_desktop_section(raw_line) {
+            if section == Some(DesktopSection::DesktopEntry) {
+                return false;
+            }
+            section = Some(next);
+            continue;
+        }
+        if section == Some(DesktopSection::DesktopEntry)
+            && let Some((key, val)) = raw_line.split_once('=')
+            && key.trim() == "X-Mend-Capture"
+            && val.trim() == "true"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn unwrap_capture_wrapper(
+    text: &str,
+    args: Vec<String>,
+    current_exe: Option<&Path>,
+) -> Vec<String> {
+    if args.len() > 3
+        && args[1] == "launch"
+        && args[2] == "--"
+        && has_desktop_entry_capture_marker(text)
+    {
+        let arg0 = Path::new(&args[0]);
+        let exe_matches = arg0.is_absolute()
+            && current_exe
+                .is_some_and(|exe| arg0 == exe || arg0.canonicalize().ok().as_deref() == Some(exe));
+        if exe_matches {
+            return args[3..].to_vec();
+        }
+    }
+    args
+}
+
+fn desktop_exec_in(id: &str, dirs: &[PathBuf]) -> Option<Vec<String>> {
+    let (_, text) = find_desktop_in(id, dirs).ok()?;
+    let exec = desktop_entry_exec(&text)?;
     let args = exec_argv(exec).ok()?;
+    // Avoid nesting `mend launch` inside `mend launch` when capture is enabled.
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    let args = unwrap_capture_wrapper(&text, args, current_exe.as_deref());
     (!args.is_empty()).then_some(args)
+}
+
+fn desktop_exec(id: &str) -> Option<Vec<String>> {
+    desktop_exec_in(id, &desktop_dirs(data_applications()))
 }
 
 /// Decode a desktop Exec value into the argv `mend launch` runs, dropping
@@ -126,7 +225,12 @@ pub(crate) fn is_field_code(arg: &str) -> bool {
 /// Encode one literal argument for a desktop Exec value, so that
 /// `split_exec` followed by `%%` unescaping returns it unchanged.
 pub(crate) fn quote_exec_arg(arg: &str) -> String {
-    let arg = arg.replace('%', "%%");
+    quote_exec_arg_raw(&arg.replace('%', "%%"))
+}
+
+/// Apply Desktop Entry Exec argument quoting and string escaping without
+/// altering `%` sequences (caller is responsible for `%` vs `%%`).
+pub(crate) fn quote_exec_arg_raw(arg: &str) -> String {
     let quoted = if arg.is_empty()
         || arg.contains(|c: char| c.is_whitespace() || EXEC_RESERVED.contains(c))
     {
@@ -140,7 +244,7 @@ pub(crate) fn quote_exec_arg(arg: &str) -> String {
         out.push('"');
         out
     } else {
-        arg
+        arg.to_owned()
     };
     let mut out = String::with_capacity(quoted.len());
     for ch in quoted.chars() {
@@ -200,76 +304,11 @@ pub(crate) fn split_exec(text: &str) -> Result<Vec<String>> {
 }
 
 pub fn capture_enable(id: &str) -> Result<()> {
-    let (source, contents) = find_desktop(id)?;
-    let desktop_id = source
-        .file_name()
-        .context("desktop entry has no filename")?
-        .to_string_lossy();
-    let output = data_applications().join(desktop_id.as_ref());
-    if output.exists() {
-        bail!(
-            "user desktop override already exists: {}; remove it before enabling capture",
-            output.display()
-        );
-    }
-    // TODO: move this prefix into src/patch override machinery so package reapply can refresh it.
-    let binary = std::env::current_exe()?
-        .canonicalize()
-        .context("canonicalize mend executable")?;
-    let binary = binary.to_string_lossy();
-    let mut lines = Vec::new();
-    let mut replaced = false;
-    for line in contents.lines() {
-        if line == "DBusActivatable=true" {
-            println!("Skipping DBusActivatable desktop entry: Exec is not used");
-            bail!("cannot enable capture for DBusActivatable entry {id:?}");
-        }
-        if let Some(exec) = line.strip_prefix("Exec=") {
-            split_exec(exec)?;
-            if !replaced {
-                lines.push("X-Mend-Capture=true".to_owned());
-                replaced = true;
-            }
-            lines.push(format!("Exec=\"{binary}\" launch -- {exec}"));
-        } else {
-            lines.push(line.to_owned());
-        }
-    }
-    ensure!(replaced, "desktop entry has no Exec field");
-    std::fs::create_dir_all(output.parent().context("applications path has no parent")?)?;
-    std::fs::write(&output, format!("{}\n", lines.join("\n")))
-        .with_context(|| format!("write {}", output.display()))?;
-    println!(
-        "Enabled capture: {}\nThis is a copy of the desktop entry and will not track upstream .desktop changes.",
-        output.display()
-    );
-    Ok(())
+    crate::patch::overrides::enable_desktop_capture(id)
 }
 
 pub fn capture_disable(id: &str) -> Result<()> {
-    let desktop_id = if id.ends_with(".desktop") {
-        id.to_owned()
-    } else {
-        format!("{id}.desktop")
-    };
-    let output = data_applications().join(desktop_id);
-    let contents = std::fs::read_to_string(&output)
-        .with_context(|| format!("read capture override {}", output.display()))?;
-    ensure!(
-        contents.lines().any(|line| line == "X-Mend-Capture=true"),
-        "desktop entry is not a mend capture override: {}",
-        output.display()
-    );
-    match std::fs::remove_file(&output) {
-        Ok(()) => {
-            println!("Disabled capture: {}", output.display());
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            bail!("no capture override found at {}", output.display())
-        }
-        Err(error) => Err(error).with_context(|| format!("remove {}", output.display())),
-    }
+    crate::patch::overrides::disable_desktop_capture(id)
 }
 
 #[cfg(test)]
@@ -293,5 +332,202 @@ mod tests {
         assert_eq!(quote_exec_arg(r"a\b"), r#""a\\\\b""#);
         assert_eq!(quote_exec_arg("$HOME`"), r#""\\$HOME\\`""#);
         assert_eq!(quote_exec_arg("%U"), "%%U");
+    }
+
+    #[test]
+    fn find_desktop_rejects_unsafe_and_empty_ids() {
+        for bad in [
+            "",
+            "   ",
+            "..",
+            ".",
+            "../etc/passwd",
+            "/usr/share/applications/foo.desktop",
+            "sub/dir",
+            r"foo\bar",
+            "a..b",
+            ".desktop",
+            "..desktop",
+        ] {
+            let err = find_desktop(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid desktop id")
+                    || err.to_string().contains("must not be empty"),
+                "expected validation error for {bad:?}, got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_entry_exec_matches_only_desktop_entry_section() {
+        // Ignores Exec= in an earlier section and picks [Desktop Entry]'s Exec=.
+        let before_section = "\
+[Desktop Action First]
+Exec=/bin/wrong
+
+[Desktop Entry]
+Type=Application
+Exec=/bin/right %U
+
+[Desktop Action Second]
+Exec=/bin/also-wrong
+";
+        assert_eq!(desktop_entry_exec(before_section), Some("/bin/right %U"));
+
+        // Stops when leaving [Desktop Entry]: does NOT fall through to [Desktop Action].
+        let missing_main = "\
+[Desktop Entry]
+Type=Application
+Name=NoExec
+
+[Desktop Action Other]
+Name=Other
+Exec=/bin/action-only
+";
+        assert_eq!(desktop_entry_exec(missing_main), None);
+
+        // Ignores Exec= outside any section and trims whitespace around '='.
+        let top_level = "Exec=/bin/outside\n[Desktop Entry]\nExec = /bin/inside\n";
+        assert_eq!(desktop_entry_exec(top_level), Some("/bin/inside"));
+    }
+
+    #[test]
+    fn find_desktop_normalizes_whitespace_padded_ids_and_preserves_direct_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let apps = root.path().join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let entry_path = apps.join("padded-demo.desktop");
+        std::fs::write(
+            &entry_path,
+            "[Desktop Entry]\nType=Application\nExec=/bin/echo ok\n",
+        )
+        .unwrap();
+        let dirs = vec![apps];
+
+        let (found_plain, _) = find_desktop_in("  padded-demo  ", &dirs).unwrap();
+        assert_eq!(found_plain, entry_path);
+        let (found_suffixed, _) = find_desktop_in(" padded-demo.desktop\t", &dirs).unwrap();
+        assert_eq!(found_suffixed, entry_path);
+        assert_eq!(
+            desktop_exec_in("  padded-demo  ", &dirs),
+            Some(vec!["/bin/echo".into(), "ok".into()])
+        );
+
+        // Unmatched direct command falls back to the original untouched argument.
+        let raw_cmd = " /bin/nonexistent-cmd ".to_owned();
+        let fallback = desktop_exec_in(&raw_cmd, &dirs).unwrap_or_else(|| vec![raw_cmd.clone()]);
+        assert_eq!(fallback, vec![raw_cmd]);
+    }
+
+    #[test]
+    fn unwrap_capture_wrapper_requires_marker_and_matching_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let our_bin = dir.path().join("mend");
+        let vendor_dir = dir.path().join("vendor");
+        std::fs::create_dir_all(&vendor_dir).unwrap();
+        let vendor_bin = vendor_dir.join("mend");
+        std::fs::write(&our_bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(&vendor_bin, "#!/bin/sh\n").unwrap();
+        let our_canon = our_bin.canonicalize().unwrap();
+
+        let captured_entry = format!(
+            "[Desktop Entry]\nType=Application\nX-Mend-Capture=true\nExec=\"{}\" launch -- /bin/app --flag\n",
+            our_canon.display()
+        );
+        let captured_args = vec![
+            our_canon.to_string_lossy().into_owned(),
+            "launch".into(),
+            "--".into(),
+            "/bin/app".into(),
+            "--flag".into(),
+        ];
+        assert_eq!(
+            unwrap_capture_wrapper(&captured_entry, captured_args.clone(), Some(&our_canon)),
+            vec!["/bin/app", "--flag"]
+        );
+
+        // Missing X-Mend-Capture=true in [Desktop Entry] must NOT unwrap.
+        let unmarked_entry = format!(
+            "[Desktop Entry]\nType=Application\nExec=\"{}\" launch -- /bin/app --flag\n\n[Desktop Action Extra]\nX-Mend-Capture=true\nExec=/bin/other\n",
+            our_canon.display()
+        );
+        assert_eq!(
+            unwrap_capture_wrapper(&unmarked_entry, captured_args.clone(), Some(&our_canon)),
+            captured_args
+        );
+
+        // Different executable whose basename happens to be "mend" must NOT unwrap,
+        // even if X-Mend-Capture=true is present.
+        let vendor_args = vec![
+            vendor_bin.to_string_lossy().into_owned(),
+            "launch".into(),
+            "--".into(),
+            "/bin/vendor-app".into(),
+        ];
+        let vendor_entry = format!(
+            "[Desktop Entry]\nType=Application\nX-Mend-Capture=true\nExec=\"{}\" launch -- /bin/vendor-app\n",
+            vendor_bin.display()
+        );
+        assert_eq!(
+            unwrap_capture_wrapper(&vendor_entry, vendor_args.clone(), Some(&our_canon)),
+            vendor_args
+        );
+
+        // Bare "mend" without canonical path match must NOT unwrap.
+        let bare_args = vec![
+            "mend".into(),
+            "launch".into(),
+            "--".into(),
+            "/bin/vendor-app".into(),
+        ];
+        assert_eq!(
+            unwrap_capture_wrapper(&vendor_entry, bare_args.clone(), Some(&our_canon)),
+            bare_args
+        );
+
+        // Bare or relative executable name that exists in CWD and canonicalizes to
+        // current_exe must STILL NOT unwrap (never resolve bare names against CWD).
+        let cwd_existing = Path::new("Cargo.toml");
+        assert!(
+            cwd_existing.is_file(),
+            "sanity check: Cargo.toml exists in project root CWD"
+        );
+        let cwd_canon = cwd_existing.canonicalize().unwrap();
+        let cwd_entry = "[Desktop Entry]\nType=Application\nX-Mend-Capture=true\nExec=Cargo.toml launch -- /bin/app\n";
+        let bare_cwd_args = vec![
+            "Cargo.toml".into(),
+            "launch".into(),
+            "--".into(),
+            "/bin/app".into(),
+        ];
+        assert_eq!(
+            unwrap_capture_wrapper(cwd_entry, bare_cwd_args.clone(), Some(&cwd_canon)),
+            bare_cwd_args
+        );
+        let rel_cwd_args = vec![
+            "./Cargo.toml".into(),
+            "launch".into(),
+            "--".into(),
+            "/bin/app".into(),
+        ];
+        assert_eq!(
+            unwrap_capture_wrapper(cwd_entry, rel_cwd_args.clone(), Some(&cwd_canon)),
+            rel_cwd_args
+        );
+
+        // Absolute symlink pointing to current_exe MUST still unwrap.
+        let abs_link = dir.path().join("mend-link");
+        std::os::unix::fs::symlink(&our_canon, &abs_link).unwrap();
+        let link_args = vec![
+            abs_link.to_string_lossy().into_owned(),
+            "launch".into(),
+            "--".into(),
+            "/bin/app".into(),
+            "--flag".into(),
+        ];
+        assert_eq!(
+            unwrap_capture_wrapper(&captured_entry, link_args, Some(&our_canon)),
+            vec!["/bin/app", "--flag"]
+        );
     }
 }

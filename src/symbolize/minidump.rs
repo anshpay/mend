@@ -9,11 +9,16 @@ use std::{
     path::Path,
     pin::pin,
     process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context as TaskContext, Poll, Waker},
     time::{Duration, SystemTime},
 };
 
 const MAX_SYMBOLS: usize = 20;
+const MAX_FETCH_WORKERS: usize = 6;
 const MAX_SYMBOL_BYTES: &str = "67108864";
 const MISS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -132,6 +137,14 @@ fn safe_component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadOutcome {
+    Found,
+    NotFound,
+    Offline,
+    CurlMissing,
+}
+
 fn fetch_crashing_thread_symbols(
     state: &ProcessState,
     cache: &Path,
@@ -155,75 +168,210 @@ fn fetch_crashing_thread_symbols(
             }
         }
     }
-    let servers: Vec<_> = urls
-        .split(',')
+    let servers = parse_symbol_servers(urls);
+    fetch_symbol_keys_with(&keys, cache, &servers, download_with_curl)
+}
+
+fn parse_symbol_servers(urls: &str) -> Vec<&str> {
+    urls.split(',')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.starts_with("https://"))
+        .collect()
+}
+
+fn fetch_symbol_keys_with<F>(
+    keys: &[SymbolKey],
+    cache: &Path,
+    servers: &[&str],
+    download: F,
+) -> Result<(bool, usize)>
+where
+    F: Fn(&str, &SymbolKey, &Path, &Path) -> Result<DownloadOutcome> + Sync,
+{
+    let servers: Vec<&str> = servers
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
         .collect();
-    let mut misses = 0;
+    let mut pre_misses = 0usize;
+    let mut pending = Vec::new();
     for key in keys {
         let dir = cache.join(&key.debug_file).join(&key.debug_id);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("create symbol cache directory {}", dir.display()))?;
         let target = dir.join(&key.filename);
         if target.is_file() {
             continue;
         }
         let marker = dir.join(format!("{}.miss", key.filename));
         if marker_is_fresh(&marker) {
-            misses += 1;
+            pre_misses += 1;
             continue;
         }
-        let mut found = false;
-        let mut offline = false;
-        for server in &servers {
-            let url = symbol_url(server, &key);
-            let temp =
-                tempfile::NamedTempFile::new_in(&dir).context("create temporary symbol file")?;
-            let result = Command::new("curl")
-                .args([
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--location",
-                    "--max-time",
-                    "15",
-                    "--max-filesize",
-                    MAX_SYMBOL_BYTES,
-                    "-o",
-                ])
-                .arg(temp.path())
-                .arg(&url)
-                .output();
-            match result {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok((false, misses));
-                }
-                Err(error) => return Err(error).context("run curl"),
-                Ok(output) if output.status.success() && temp.path().metadata()?.len() > 0 => {
-                    temp.persist(&target)
-                        .context("atomically install downloaded symbols")?;
-                    found = true;
-                    break;
-                }
-                // curl exits 22 for an HTTP error (e.g. 404): the server has no
-                // symbols. Anything else (offline, timeout) may succeed later.
-                Ok(output) if output.status.code() == Some(22) => {}
-                Ok(_) => offline = true,
-            }
+        if servers.is_empty() {
+            continue;
         }
-        if !found {
-            if !offline {
-                std::fs::write(&marker, []).context("write symbol miss marker")?;
-            }
-            misses += 1;
-        }
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create symbol cache directory {}", dir.display()))?;
+        pending.push((key, dir, target, marker));
     }
-    Ok((true, misses))
+    if pending.is_empty() || servers.is_empty() {
+        return Ok((true, pre_misses));
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let curl_missing = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let misses = AtomicUsize::new(pre_misses);
+    let fatal_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let worker_count = pending.len().min(MAX_FETCH_WORKERS);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    if curl_missing.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                    let Some((key, dir, target, marker)) = pending.get(idx) else {
+                        break;
+                    };
+                    let mut found = false;
+                    let mut offline = false;
+                    let mut aborted = false;
+                    for server in &servers {
+                        if curl_missing.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                            aborted = true;
+                            break;
+                        }
+                        match download(server, key, dir, target) {
+                            Ok(DownloadOutcome::Found) => {
+                                found = true;
+                                break;
+                            }
+                            Ok(DownloadOutcome::NotFound) => {}
+                            Ok(DownloadOutcome::Offline) => {
+                                offline = true;
+                            }
+                            Ok(DownloadOutcome::CurlMissing) => {
+                                curl_missing.store(true, Ordering::Release);
+                                aborted = true;
+                                break;
+                            }
+                            Err(error) => {
+                                let mut guard =
+                                    fatal_error.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.is_none() {
+                                    *guard = Some(error);
+                                }
+                                failed.store(true, Ordering::Release);
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if aborted {
+                        break;
+                    }
+                    if !found {
+                        if !offline
+                            && let Err(error) =
+                                std::fs::write(marker, []).context("write symbol miss marker")
+                        {
+                            let mut guard = fatal_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(error);
+                            }
+                            failed.store(true, Ordering::Release);
+                            break;
+                        }
+                        misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = fatal_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
+    }
+    if curl_missing.load(Ordering::Acquire) {
+        return Ok((false, misses.load(Ordering::Relaxed)));
+    }
+    Ok((true, misses.load(Ordering::Relaxed)))
+}
+
+fn curl_args(temp_path: &Path, url: &str) -> Vec<std::ffi::OsString> {
+    vec![
+        "--fail".into(),
+        "--silent".into(),
+        "--show-error".into(),
+        "--proto".into(),
+        "=https".into(),
+        "--proto-redir".into(),
+        "=https".into(),
+        "--location".into(),
+        "--max-time".into(),
+        "15".into(),
+        "--max-filesize".into(),
+        MAX_SYMBOL_BYTES.into(),
+        "--write-out".into(),
+        "%{http_code}".into(),
+        "-o".into(),
+        temp_path.as_os_str().to_os_string(),
+        "--".into(),
+        url.into(),
+    ]
+}
+
+fn parse_http_status(stdout: &[u8]) -> Option<u16> {
+    std::str::from_utf8(stdout).ok()?.trim().parse::<u16>().ok()
+}
+
+fn classify_curl_failure(status: std::process::ExitStatus, stdout: &[u8]) -> DownloadOutcome {
+    // curl exits 22 for any HTTP >= 400 response. Only definitive missing
+    // statuses (404/410) should cache a `.miss` marker; transient errors such
+    // as 429 or 5xx remain `Offline` so future retries are not suppressed.
+    if status.code() == Some(22) && matches!(parse_http_status(stdout), Some(404 | 410)) {
+        DownloadOutcome::NotFound
+    } else {
+        DownloadOutcome::Offline
+    }
+}
+
+fn download_with_curl(
+    server: &str,
+    key: &SymbolKey,
+    dir: &Path,
+    target: &Path,
+) -> Result<DownloadOutcome> {
+    download_with_curl_bin(Path::new("curl"), server, key, dir, target)
+}
+
+fn download_with_curl_bin(
+    curl: &Path,
+    server: &str,
+    key: &SymbolKey,
+    dir: &Path,
+    target: &Path,
+) -> Result<DownloadOutcome> {
+    let url = symbol_url(server, key);
+    let temp = tempfile::NamedTempFile::new_in(dir).context("create temporary symbol file")?;
+    let result = Command::new(curl)
+        .args(curl_args(temp.path(), &url))
+        .output();
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(DownloadOutcome::CurlMissing)
+        }
+        Err(error) => Err(error).context("run curl"),
+        Ok(output) if output.status.success() && temp.path().metadata()?.len() > 0 => {
+            temp.persist(target)
+                .context("atomically install downloaded symbols")?;
+            Ok(DownloadOutcome::Found)
+        }
+        Ok(output) => Ok(classify_curl_failure(output.status, &output.stdout)),
+    }
 }
 
 fn symbol_url(server: &str, key: &SymbolKey) -> String {
@@ -425,5 +573,311 @@ mod tests {
         let output = report.render();
         assert!(output.find("crashing thread").unwrap() < output.find("thread 1").unwrap());
         assert!(output.contains("@ 0x1234"));
+    }
+
+    fn make_key(name: &str) -> SymbolKey {
+        SymbolKey {
+            debug_file: format!("{name}.so"),
+            debug_id: format!("ID_{name}"),
+            filename: format!("{name}.so.sym"),
+        }
+    }
+
+    #[test]
+    fn parallel_fetch_handles_empty_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = AtomicUsize::new(0);
+        let (ok, misses) =
+            fetch_symbol_keys_with(&[], dir.path(), &["https://s1.example"], |_, _, _, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(DownloadOutcome::Found)
+            })
+            .unwrap();
+        assert!(ok);
+        assert_eq!(misses, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parallel_fetch_filters_cached_files_and_fresh_miss_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = make_key("cached");
+        let missed = make_key("missed");
+        let fresh = make_key("fresh");
+
+        let cached_dir = dir.path().join(&cached.debug_file).join(&cached.debug_id);
+        std::fs::create_dir_all(&cached_dir).unwrap();
+        std::fs::write(cached_dir.join(&cached.filename), b"MODULE linux").unwrap();
+
+        let missed_dir = dir.path().join(&missed.debug_file).join(&missed.debug_id);
+        std::fs::create_dir_all(&missed_dir).unwrap();
+        std::fs::write(missed_dir.join(format!("{}.miss", missed.filename)), []).unwrap();
+
+        let fetched = Mutex::new(Vec::new());
+        let (ok, misses) = fetch_symbol_keys_with(
+            &[cached, missed, fresh.clone()],
+            dir.path(),
+            &["https://s1.example"],
+            |_, key, d, target| {
+                fetched.lock().unwrap().push(key.debug_file.clone());
+                let temp = tempfile::NamedTempFile::new_in(d)?;
+                std::fs::write(temp.path(), b"MODULE linux")?;
+                temp.persist(target)?;
+                Ok(DownloadOutcome::Found)
+            },
+        )
+        .unwrap();
+
+        assert!(ok);
+        assert_eq!(misses, 1);
+        assert_eq!(*fetched.lock().unwrap(), vec!["fresh.so"]);
+        assert!(
+            dir.path()
+                .join(&fresh.debug_file)
+                .join(&fresh.debug_id)
+                .join(&fresh.filename)
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn parallel_fetch_tries_servers_and_writes_miss_markers_only_when_online() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..10).map(|i| make_key(&format!("mod{i}"))).collect();
+        let (ok, misses) = fetch_symbol_keys_with(
+            &keys,
+            dir.path(),
+            &["https://s1.example", "https://s2.example"],
+            |server, key, d, target| {
+                if key.debug_file == "mod0.so" || key.debug_file == "mod1.so" {
+                    // Available only on fallback server.
+                    if server == "https://s2.example" {
+                        let temp = tempfile::NamedTempFile::new_in(d)?;
+                        std::fs::write(temp.path(), b"MODULE linux")?;
+                        temp.persist(target)?;
+                        return Ok(DownloadOutcome::Found);
+                    }
+                    return Ok(DownloadOutcome::NotFound);
+                }
+                if key.debug_file == "mod2.so" {
+                    // Offline/transient error on one server must suppress `.miss` marker.
+                    return Ok(DownloadOutcome::Offline);
+                }
+                Ok(DownloadOutcome::NotFound)
+            },
+        )
+        .unwrap();
+
+        assert!(ok);
+        // 2 found (mod0, mod1), 8 missed (mod2..mod9).
+        assert_eq!(misses, 8);
+        for k in &keys[..2] {
+            let p = dir.path().join(&k.debug_file).join(&k.debug_id);
+            assert!(p.join(&k.filename).is_file());
+            assert!(!p.join(format!("{}.miss", k.filename)).exists());
+        }
+        // mod2 had offline error: no .miss marker written.
+        let mod2_dir = dir.path().join(&keys[2].debug_file).join(&keys[2].debug_id);
+        assert!(!mod2_dir.join(format!("{}.miss", keys[2].filename)).exists());
+        // mod3..mod9 returned 404 on all servers: .miss markers written.
+        for k in &keys[3..] {
+            let p = dir.path().join(&k.debug_file).join(&k.debug_id);
+            assert!(p.join(format!("{}.miss", k.filename)).is_file());
+        }
+    }
+
+    #[test]
+    fn parallel_fetch_short_circuits_when_curl_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..12).map(|i| make_key(&format!("m{i}"))).collect();
+        let calls = AtomicUsize::new(0);
+        let (ok, _misses) = fetch_symbol_keys_with(
+            &keys,
+            dir.path(),
+            &["https://s1.example", "https://s2.example"],
+            |_, _, _, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(DownloadOutcome::CurlMissing)
+            },
+        )
+        .unwrap();
+
+        assert!(!ok);
+        assert!(calls.load(Ordering::Relaxed) <= MAX_FETCH_WORKERS);
+        for k in &keys {
+            let marker = dir
+                .path()
+                .join(&k.debug_file)
+                .join(&k.debug_id)
+                .join(format!("{}.miss", k.filename));
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn parallel_fetch_propagates_fatal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..8).map(|i| make_key(&format!("e{i}"))).collect();
+        let err =
+            fetch_symbol_keys_with(&keys, dir.path(), &["https://s1.example"], |_, _, _, _| {
+                Err(anyhow::anyhow!("boom"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn empty_or_non_https_servers_return_early_without_writing_miss_markers() {
+        assert_eq!(
+            parse_symbol_servers(
+                "http://insecure.example, file:///etc/passwd, --config=/tmp/evil, https://valid.example, "
+            ),
+            vec!["https://valid.example"]
+        );
+        assert!(parse_symbol_servers("").is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let pre_missed = make_key("pre");
+        let fresh = make_key("fresh");
+        let pre_dir = dir
+            .path()
+            .join(&pre_missed.debug_file)
+            .join(&pre_missed.debug_id);
+        std::fs::create_dir_all(&pre_dir).unwrap();
+        std::fs::write(pre_dir.join(format!("{}.miss", pre_missed.filename)), []).unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let (ok, misses) = fetch_symbol_keys_with(
+            &[pre_missed, fresh.clone()],
+            dir.path(),
+            &["http://not-https.example", "--inject"],
+            |_, _, _, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(DownloadOutcome::NotFound)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(misses, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let fresh_marker = dir
+            .path()
+            .join(&fresh.debug_file)
+            .join(&fresh.debug_id)
+            .join(format!("{}.miss", fresh.filename));
+        assert!(
+            !fresh_marker.exists(),
+            "empty/filtered server list must never write .miss markers"
+        );
+    }
+
+    #[test]
+    fn curl_args_include_double_dash_before_url_and_capture_http_code() {
+        let args = curl_args(
+            Path::new("/tmp/sym.tmp"),
+            "https://symbols.example/a/b/c.sym",
+        );
+        let len = args.len();
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], "https://symbols.example/a/b/c.sym");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--write-out" && w[1] == "%{http_code}")
+        );
+    }
+
+    #[test]
+    fn curl_exit_22_maps_only_definitive_missing_http_statuses_to_not_found() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exit_22 = std::process::ExitStatus::from_raw(22 << 8);
+        let exit_28 = std::process::ExitStatus::from_raw(28 << 8);
+
+        assert_eq!(
+            classify_curl_failure(exit_22, b"404"),
+            DownloadOutcome::NotFound
+        );
+        assert_eq!(
+            classify_curl_failure(exit_22, b"410\n"),
+            DownloadOutcome::NotFound
+        );
+        for transient in [
+            b"429".as_slice(),
+            b"500",
+            b"502",
+            b"503",
+            b"504",
+            b"408",
+            b"000",
+            b"",
+        ] {
+            assert_eq!(
+                classify_curl_failure(exit_22, transient),
+                DownloadOutcome::Offline,
+                "status {:?} should be treated as transient Offline",
+                String::from_utf8_lossy(transient)
+            );
+        }
+        assert_eq!(
+            classify_curl_failure(exit_28, b"404"),
+            DownloadOutcome::Offline
+        );
+
+        // End-to-end with fake curl scripts: 503 must not create a `.miss` marker, 404 must.
+        let dir = tempfile::tempdir().unwrap();
+        let make_curl = |name: &str, http_code: &str| {
+            let script = dir.path().join(name);
+            let body = format!("#!/bin/sh\nprintf '%s' '{http_code}'\nexit 22\n");
+            let status = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                    "sh",
+                    &body,
+                ])
+                .arg(&script)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            script
+        };
+        let curl_503 = make_curl("curl-503", "503");
+        let curl_404 = make_curl("curl-404", "404");
+
+        let cache = dir.path().join("cache");
+        let key_503 = make_key("transient");
+        let (ok, misses) = fetch_symbol_keys_with(
+            std::slice::from_ref(&key_503),
+            &cache,
+            &["https://s1.example"],
+            |server, key, d, target| download_with_curl_bin(&curl_503, server, key, d, target),
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(misses, 1);
+        let marker_503 = cache
+            .join(&key_503.debug_file)
+            .join(&key_503.debug_id)
+            .join(format!("{}.miss", key_503.filename));
+        assert!(
+            !marker_503.exists(),
+            "transient 503 must not write a .miss marker"
+        );
+
+        let key_404 = make_key("missing");
+        let (ok, misses) = fetch_symbol_keys_with(
+            std::slice::from_ref(&key_404),
+            &cache,
+            &["https://s1.example"],
+            |server, key, d, target| download_with_curl_bin(&curl_404, server, key, d, target),
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(misses, 1);
+        let marker_404 = cache
+            .join(&key_404.debug_file)
+            .join(&key_404.debug_id)
+            .join(format!("{}.miss", key_404.filename));
+        assert!(marker_404.is_file(), "404 must write a .miss marker");
     }
 }

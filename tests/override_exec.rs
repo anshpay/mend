@@ -44,6 +44,7 @@ fn override_launch_preserves_environment_and_argument_boundaries() {
             .args(args)
             .env("PATH", &path)
             .env("MEND_HOME", &home)
+            .env("MEND_NO_NOTIFY", "1")
             .env("XDG_DATA_HOME", &data)
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
@@ -126,6 +127,7 @@ fn desktop_launch_and_patch_use_xdg_user_precedence() {
         let output = Command::new(env!("CARGO_BIN_EXE_mend"))
             .args(args)
             .env("MEND_HOME", &home)
+            .env("MEND_NO_NOTIFY", "1")
             .env("XDG_DATA_HOME", &data)
             .env("XDG_DATA_DIRS", &system)
             .output()
@@ -169,6 +171,7 @@ fn desktop_override_preserves_each_action_command() {
         let output = Command::new(env!("CARGO_BIN_EXE_mend"))
             .args(args)
             .env("MEND_HOME", &home)
+            .env("MEND_NO_NOTIFY", "1")
             .env("XDG_DATA_HOME", &data)
             .output()
             .unwrap();
@@ -191,4 +194,74 @@ fn desktop_override_preserves_each_action_command() {
     assert_eq!(fs::read_to_string(&desktop).unwrap(), expected);
     run(&["patch", "disable", "mend-action-fixture/flags"]);
     assert_eq!(fs::read_to_string(&desktop).unwrap(), template);
+}
+
+#[test]
+fn reapply_refreshes_capture_only_desktop_after_upstream_update() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("mend");
+    let data = home.join("data");
+    let apps = data.join("applications");
+    let system = root.path().join("system");
+    fs::create_dir_all(&apps).unwrap();
+    fs::create_dir_all(system.join("applications")).unwrap();
+    let desktop_id = "mend-capture-only-fixture.desktop";
+    let system_desktop = system.join("applications").join(desktop_id);
+    fs::write(
+        &system_desktop,
+        "[Desktop Entry]\nType=Application\nName=CaptureOnly v1\nExec=/bin/echo v1\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_mend"))
+            .args(args)
+            .env("MEND_HOME", &home)
+            .env("MEND_NO_NOTIFY", "1")
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_DATA_DIRS", &system)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output
+    };
+
+    run(&["capture", "enable", desktop_id]);
+    let user_desktop = apps.join(desktop_id);
+    let initial = fs::read_to_string(&user_desktop).unwrap();
+    assert!(initial.contains("Name=CaptureOnly v1"), "{initial}");
+    assert!(initial.contains(" launch -- /bin/echo v1"), "{initial}");
+
+    // Simulate an upstream package update modifying the system .desktop file.
+    fs::write(
+        &system_desktop,
+        "[Desktop Entry]\nType=Application\nName=CaptureOnly v2\nExec=/bin/echo v2\n",
+    )
+    .unwrap();
+
+    // User-space `mend reapply` refreshes capture-only desktop entries.
+    run(&["reapply"]);
+    let updated = fs::read_to_string(&user_desktop).unwrap();
+    assert!(updated.contains("Name=CaptureOnly v2"), "{updated}");
+    assert!(updated.contains(" launch -- /bin/echo v2"), "{updated}");
+
+    // Also verify `mend reapply --record <empty>` refreshes capture-only entries.
+    fs::write(
+        &system_desktop,
+        "[Desktop Entry]\nType=Application\nName=CaptureOnly v3\nExec=/bin/echo v3\n",
+    )
+    .unwrap();
+    let empty_record = root.path().join("empty-record.json");
+    fs::write(&empty_record, "[]").unwrap();
+    run(&["reapply", "--record", empty_record.to_str().unwrap()]);
+    let updated_v3 = fs::read_to_string(&user_desktop).unwrap();
+    assert!(updated_v3.contains("Name=CaptureOnly v3"), "{updated_v3}");
+    assert!(
+        updated_v3.contains(" launch -- /bin/echo v3"),
+        "{updated_v3}"
+    );
+
+    // Disable capture removes the generated user override cleanly.
+    run(&["capture", "disable", desktop_id]);
+    assert!(!user_desktop.exists());
 }

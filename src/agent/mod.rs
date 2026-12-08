@@ -23,6 +23,10 @@ cmd = ["opencode", "--prompt", "{prompt}"]
 
 [agents.gemini]
 cmd = ["gemini", "-i", "{prompt}"]
+
+# Local / offline model example (uncomment and set default = "ollama" to use):
+# [agents.ollama]
+# cmd = ["ollama", "run", "qwen2.5-coder", "{prompt}"]
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +106,114 @@ pub fn launch(agent: Option<&str>, prompt: &str, cwd: &Path, wait: bool) -> Resu
     launch_inner(agent, prompt, cwd, wait, None)
 }
 
+fn substitute_template(template: &str, prompt: &str, dir: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{prompt}") {
+            out.push_str(prompt);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{dir}") {
+            out.push_str(dir);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn has_systemd_user_session() -> bool {
+    has_systemd_user_session_with(
+        std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS"),
+        || {
+            crate::util::which("systemctl")
+                .is_some_and(|systemctl| probe_systemd_user_manager(&systemctl))
+        },
+    )
+}
+
+const SYSTEMD_USER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn probe_systemd_user_manager(systemctl: &Path) -> bool {
+    probe_systemd_user_manager_with_timeout(systemctl, SYSTEMD_USER_PROBE_TIMEOUT)
+}
+
+fn terminate_and_reap(child: &mut std::process::Child) {
+    let pgid = child.id() as libc::pid_t;
+    if pgid > 0 {
+        // SAFETY: child was spawned into its own process group (pgid == pid) and
+        // has not been reaped yet, so its PID/PGID cannot have been recycled.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn probe_systemd_user_manager_with_timeout(systemctl: &Path, timeout: std::time::Duration) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(systemctl)
+        .args(["--user", "show", "--property=Version"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    terminate_and_reap(&mut child);
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(20).min(remaining));
+            }
+            Err(_) => {
+                terminate_and_reap(&mut child);
+                return false;
+            }
+        }
+    }
+}
+
+fn has_systemd_user_session_with(
+    xdg_runtime_dir: Option<std::path::PathBuf>,
+    dbus_session_bus: Option<std::ffi::OsString>,
+    probe_manager: impl FnOnce() -> bool,
+) -> bool {
+    let runtime_dir = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty());
+    let has_dbus = dbus_session_bus.is_some_and(|v| !v.is_empty());
+
+    // A live private systemd user manager socket proves the manager is reachable
+    // without spawning an external probe.
+    if let Some(ref dir) = runtime_dir
+        && std::os::unix::net::UnixStream::connect(dir.join("systemd/private")).is_ok()
+    {
+        return true;
+    }
+    // `systemd-run --user` cannot connect when neither variable is set.
+    if runtime_dir.is_none() && !has_dbus {
+        return false;
+    }
+    // A D-Bus address or runtime dir alone is not proof of systemd --user
+    // (e.g. non-systemd desktops or containers with dbus-run-session).
+    probe_manager()
+}
+
 fn launch_scoped(
     agent: Option<&str>,
     prompt: &str,
@@ -109,11 +221,15 @@ fn launch_scoped(
     wait: bool,
     crash_id: i64,
 ) -> Result<String> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let unit = format!("mend-diag-{crash_id}-{}", stamp % 1_000_000_000);
-    launch_inner(agent, prompt, cwd, wait, Some(&unit))
+    let unit = if crate::util::which("systemd-run").is_some() && has_systemd_user_session() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        Some(format!("mend-diag-{crash_id}-{}", stamp % 1_000_000_000))
+    } else {
+        None
+    };
+    launch_inner(agent, prompt, cwd, wait, unit.as_deref())
 }
 
 fn launch_inner(
@@ -129,22 +245,18 @@ fn launch_inner(
         .agents
         .get(name)
         .with_context(|| format!("unknown agent {name:?}"))?;
+    let cwd_str = cwd.to_string_lossy();
     let argv: Vec<String> = spec
         .cmd
         .iter()
-        .map(|part| {
-            part.replace("{prompt}", prompt)
-                .replace("{dir}", &cwd.to_string_lossy())
-        })
+        .map(|part| substitute_template(part, prompt, &cwd_str))
         .collect();
     if argv.iter().any(|s| s.is_empty()) {
         bail!("agent command contains an empty executable");
     }
 
     let mut scoped_argv = Vec::new();
-    if let Some(unit) = unit
-        && crate::util::which("systemd-run").is_some()
-    {
+    if let Some(unit) = unit {
         scoped_argv.extend([
             "systemd-run".into(),
             "--user".into(),
@@ -216,39 +328,46 @@ pub fn debug(
     // Only core dumps carry core-derived data worth gating on consent.
     let allow_core = crash.source == Source::Coredump && (include_core || ask_core_consent()?);
     let dir = crate::paths::bundles_dir().join(id.to_string());
-    std::fs::create_dir_all(&dir).with_context(|| format!("create bundle {}", dir.display()))?;
-    if fix {
-        let diagnosis = read_diagnosis(&dir)?;
-        if diagnosis.status != DiagnosisStatus::Diagnosed {
-            bail!("fix phase requires a diagnosis with status diagnosed");
-        }
-    }
-    let report = make_crash_report(&crash, allow_core);
-    std::fs::write(dir.join("crash.md"), redact::redact(&report))?;
-    std::fs::write(dir.join("diagnosis.example.json"), DIAGNOSIS_EXAMPLE)?;
-    let instructions = if fix {
-        include_str!("fix-instructions.md")
-    } else {
-        include_str!("instructions.md")
-    };
-    let instructions = instructions.replace("{{SOURCE_ADDENDUM}}", source_addendum(crash.source));
-    std::fs::write(dir.join("INSTRUCTIONS.md"), instructions)?;
-    if no_launch {
-        println!("{}", dir.display());
-        return Ok(());
-    }
-    let config = read_agents()?;
-    let agent_name = agent.unwrap_or(&config.default);
-    if !fix {
-        // A result left by an earlier run must not be imported as this run's.
-        match std::fs::remove_file(dir.join("diagnosis.json")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).context("remove stale diagnosis.json");
+    let agent_name = {
+        let _bundle_lock = crate::gc::lock_bundles(&crate::paths::data_dir())?;
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create bundle {}", dir.display()))?;
+        if fix {
+            let diagnosis = read_diagnosis(&dir)?;
+            if diagnosis.status != DiagnosisStatus::Diagnosed {
+                bail!("fix phase requires a diagnosis with status diagnosed");
             }
-            _ => {}
         }
-    }
-    let row = crate::db::insert_diagnosis(&conn, id, agent_name, "launched")?;
+        let report = make_crash_report(&crash, allow_core);
+        std::fs::write(dir.join("crash.md"), report)?;
+        std::fs::write(dir.join("diagnosis.example.json"), DIAGNOSIS_EXAMPLE)?;
+        let instructions = if fix {
+            include_str!("fix-instructions.md")
+        } else {
+            include_str!("instructions.md")
+        };
+        let instructions =
+            instructions.replace("{{SOURCE_ADDENDUM}}", source_addendum(crash.source));
+        std::fs::write(dir.join("INSTRUCTIONS.md"), instructions)?;
+        if no_launch {
+            println!("{}", dir.display());
+            return Ok(());
+        }
+        let config = read_agents()?;
+        let agent_name = agent.unwrap_or(&config.default).to_owned();
+        if !fix {
+            // A result left by an earlier run must not be imported as this run's.
+            match std::fs::remove_file(dir.join("diagnosis.json")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).context("remove stale diagnosis.json");
+                }
+                _ => {}
+            }
+        }
+        agent_name
+    };
+    let outcome = if fix { "fix-launched" } else { "launched" };
+    let row = crate::db::insert_diagnosis(&conn, id, &agent_name, outcome)?;
     let prompt = if fix {
         "Read diagnosis.json, crash.md, and INSTRUCTIONS.md in this directory. Follow the fix instructions."
     } else {
@@ -269,7 +388,7 @@ pub fn debug(
         return Err(error);
     }
     if wait && !fix {
-        import_diagnosis(&conn, id, agent_name, &dir)?;
+        import_diagnosis(&conn, id, &agent_name, &dir)?;
     }
     Ok(())
 }
@@ -393,6 +512,71 @@ fn read_diagnosis(dir: &Path) -> Result<Diagnosis> {
     parse_diagnosis(&content).with_context(|| format!("validate {}", path.display()))
 }
 
+fn store_parsed_diagnosis(
+    conn: &rusqlite::Connection,
+    id: i64,
+    agent: &str,
+    diagnosis: &Diagnosis,
+    raw_json: &str,
+) -> Result<()> {
+    let fix_level = match diagnosis.fix.ladder_level {
+        FixLevel::None => "none",
+        FixLevel::Override => "override",
+        FixLevel::FilePatch => "file_patch",
+        FixLevel::SourceRebuild => "source_rebuild",
+    };
+    crate::db::store_diagnosis(
+        conn,
+        &crate::db::DiagnosisResult {
+            crash_id: id,
+            agent,
+            summary: &diagnosis.summary,
+            status: &diagnosis.status.to_string(),
+            confidence: diagnosis.root_cause.confidence,
+            classification: &diagnosis.classification,
+            fix_level,
+            json: raw_json,
+        },
+    )
+}
+
+fn row_awaits_diagnosis_import(row: &crate::db::DiagnosisRow) -> bool {
+    row.outcome.as_deref() == Some("launched") && row.status.is_none() && row.json.is_none()
+}
+
+/// Import a completed `bundles/<id>/diagnosis.json` for a previously launched
+/// background diagnosis run only when the latest row still awaits a diagnosis
+/// result (`outcome = "launched"`) and the file exists and passes full
+/// schema-v1 validation. Non-diagnosis runs (such as `debug --fix`, recorded
+/// with `"fix-launched"`) and missing, unreadable, partial, or invalid files
+/// leave the row untouched instead of importing stale data or recording
+/// `invalid-result`.
+pub(crate) fn try_import_valid_diagnosis(
+    conn: &rusqlite::Connection,
+    id: i64,
+    agent: &str,
+    dir: &Path,
+) -> Result<bool> {
+    if !crate::db::get_diagnosis(conn, id)?
+        .as_ref()
+        .is_some_and(row_awaits_diagnosis_import)
+    {
+        return Ok(false);
+    }
+    let path = dir.join("diagnosis.json");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let Ok(diagnosis) = parse_diagnosis(&content) else {
+        return Ok(false);
+    };
+    store_parsed_diagnosis(conn, id, agent, &diagnosis, &content)?;
+    Ok(true)
+}
+
 fn import_diagnosis(conn: &rusqlite::Connection, id: i64, agent: &str, dir: &Path) -> Result<()> {
     let path = dir.join("diagnosis.json");
     let content = match std::fs::read_to_string(&path) {
@@ -404,27 +588,7 @@ fn import_diagnosis(conn: &rusqlite::Connection, id: i64, agent: &str, dir: &Pat
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     match parse_diagnosis(&content) {
-        Ok(diagnosis) => {
-            let fix_level = match diagnosis.fix.ladder_level {
-                FixLevel::None => "none",
-                FixLevel::Override => "override",
-                FixLevel::FilePatch => "file_patch",
-                FixLevel::SourceRebuild => "source_rebuild",
-            };
-            crate::db::store_diagnosis(
-                conn,
-                &crate::db::DiagnosisResult {
-                    crash_id: id,
-                    agent,
-                    summary: &diagnosis.summary,
-                    status: &diagnosis.status.to_string(),
-                    confidence: diagnosis.root_cause.confidence,
-                    classification: &diagnosis.classification,
-                    fix_level,
-                    json: &content,
-                },
-            )
-        }
+        Ok(diagnosis) => store_parsed_diagnosis(conn, id, agent, &diagnosis, &content),
         Err(error) => crate::db::record_invalid_diagnosis(conn, id, agent, &format!("{error:#}")),
     }
 }
@@ -439,20 +603,76 @@ impl std::fmt::Display for DiagnosisStatus {
     }
 }
 
-pub fn show_diagnosis(id: i64) -> Result<()> {
+#[derive(Serialize)]
+struct DiagnosisJsonOutput<'a> {
+    crash_id: i64,
+    agent: &'a str,
+    summary: Option<&'a str>,
+    outcome: Option<&'a str>,
+    status: Option<&'a str>,
+    confidence: Option<f64>,
+    classification: Option<&'a str>,
+    fix_level: Option<&'a str>,
+    diagnosis: Option<serde_json::Value>,
+}
+
+fn format_diagnosis_json(id: i64, row: Option<&crate::db::DiagnosisRow>) -> Result<String> {
+    let payload = row.map(|row| {
+        let diagnosis = row.json.as_deref().map(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+        });
+        DiagnosisJsonOutput {
+            crash_id: id,
+            agent: &row.agent,
+            summary: row.summary.as_deref(),
+            outcome: row.outcome.as_deref(),
+            status: row.status.as_deref(),
+            confidence: row.confidence,
+            classification: row.classification.as_deref(),
+            fix_level: row.fix_level.as_deref(),
+            diagnosis,
+        }
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+fn sync_diagnosis_for_show(
+    conn: &rusqlite::Connection,
+    id: i64,
+    dir: &Path,
+    default_agent: impl FnOnce() -> Result<String>,
+) -> Result<Option<crate::db::DiagnosisRow>> {
+    // Only import when a diagnosis run awaits a result (or no row exists yet,
+    // e.g. `--no-launch`) and the agent has written a file; never overwrite a
+    // `debug --fix` (`fix-launched`), failed, or already-recorded row with an
+    // existing input `diagnosis.json`.
+    let existing = crate::db::get_diagnosis(conn, id)?;
+    let should_import = match existing.as_ref() {
+        Some(row) => row_awaits_diagnosis_import(row),
+        None => true,
+    };
+    if should_import && dir.join("diagnosis.json").is_file() {
+        let agent = match existing {
+            Some(row) => row.agent,
+            None => default_agent()?,
+        };
+        import_diagnosis(conn, id, &agent, dir)?;
+        return crate::db::get_diagnosis(conn, id);
+    }
+    Ok(existing)
+}
+
+pub fn show_diagnosis_cmd(id: i64, json: bool) -> Result<()> {
     let conn = crate::db::open()?;
     crate::db::get_crash(&conn, id)?.with_context(|| format!("crash #{id} not found"))?;
     let dir = crate::paths::bundles_dir().join(id.to_string());
-    // Only import when the agent has written a result; a missing file just
-    // means the diagnosis is still running and must not be recorded as invalid.
-    if dir.join("diagnosis.json").is_file() {
-        let agent = match crate::db::get_diagnosis(&conn, id)? {
-            Some(row) => row.agent,
-            None => read_agents()?.default,
-        };
-        import_diagnosis(&conn, id, &agent, &dir)?;
+    let row = sync_diagnosis_for_show(&conn, id, &dir, || Ok(read_agents()?.default))?;
+    if json {
+        println!("{}", format_diagnosis_json(id, row.as_ref())?);
+        return Ok(());
     }
-    match crate::db::get_diagnosis(&conn, id)? {
+    match row {
         Some(row) => println!(
             "Crash #{id}: {}\nStatus: {}\nConfidence: {}\nClassification: {}\nFix level: {}\nSaved JSON: {}",
             row.summary.unwrap_or_else(|| "(no summary)".into()),
@@ -517,11 +737,7 @@ fn make_crash_report(c: &crate::db::Crash, include_core: bool) -> String {
         ("Package", option(c.package.as_deref()).to_owned()),
         ("Version", option(c.version.as_deref()).to_owned()),
     ] {
-        out.push_str(&format!(
-            "| {} | {} |\n",
-            markdown_cell(field),
-            markdown_cell(&value)
-        ));
+        out.push_str(&markdown_table_row(field, &value));
     }
     out.push_str("\nRedaction is best-effort. Missing, redacted, and truncated evidence is marked where detected.\n\n");
     let since = c.time.saturating_sub(30);
@@ -566,9 +782,10 @@ fn make_crash_report(c: &crate::db::Crash, include_core: bool) -> String {
             let text = String::from_utf8_lossy(&result.stdout);
             let bounded = text.lines().take(100).collect::<Vec<_>>().join("\n");
             if !bounded.trim().is_empty() {
+                let safe = redact::redact(&bounded);
                 out.push_str(&format!(
                     "### {scope}, PID/executable/unit filtered\n\n{}\n\n",
-                    crate::util::fenced(&bounded, "text")
+                    crate::util::fenced(&safe, "text")
                 ));
             }
         }
@@ -594,9 +811,10 @@ fn make_crash_report(c: &crate::db::Crash, include_core: bool) -> String {
                 .collect::<Vec<_>>()
                 .join("\n");
             if !context.trim().is_empty() {
+                let safe = redact::redact(&context);
                 out.push_str(&format!(
                     "### {scope}, small unfiltered context window\n\n{}\n\n",
-                    crate::util::fenced(&context, "text")
+                    crate::util::fenced(&safe, "text")
                 ));
             }
         }
@@ -621,7 +839,8 @@ fn make_crash_report(c: &crate::db::Crash, include_core: bool) -> String {
                     lines.len() - kept.len()
                 ));
             }
-            out.push_str(&crate::util::fenced(&kept.join("\n"), "text"));
+            let safe = redact::redact(&kept.join("\n"));
+            out.push_str(&crate::util::fenced(&safe, "text"));
         } else {
             out.push_str("[absent or unreadable]\n");
         }
@@ -629,37 +848,15 @@ fn make_crash_report(c: &crate::db::Crash, include_core: bool) -> String {
     if c.source == Source::Crashpad {
         out.push_str(&crashpad_section(c));
     }
-    if let Ok(data) = std::fs::read_to_string("/var/log/pacman.log") {
-        let lines: Vec<&str> = data
-            .lines()
-            .filter(|l| {
-                (l.contains("[ALPM] upgraded ") || l.contains("[ALPM] installed "))
-                    && c.package
-                        .as_ref()
-                        .is_some_and(|p| l.contains(&format!(" {p} (")))
-            })
-            .collect();
-        if !lines.is_empty() {
-            out.push_str(&format!(
-                "\n## Recent pacman updates for crashing package (untrusted evidence)\n\n{}\n",
-                crate::util::fenced(
-                    &lines
-                        .iter()
-                        .rev()
-                        .take(20)
-                        .rev()
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    "text"
-                )
-            ));
-        } else {
-            out.push_str("\n## Recent pacman updates for crashing package\n\n[no matching package update entries]\n");
-        }
-    } else {
-        out.push_str("\n## Recent pacman updates\n\n[absent or unreadable: /var/log/pacman.log]\n");
-    }
+    out.push_str(&package_updates_section(
+        c.package.as_deref(),
+        &[
+            (PackageLogKind::Pacman, Path::new("/var/log/pacman.log")),
+            (PackageLogKind::Dpkg, Path::new("/var/log/dpkg.log")),
+            (PackageLogKind::Dnf, Path::new("/var/log/dnf5.log")),
+            (PackageLogKind::Dnf, Path::new("/var/log/dnf.rpm.log")),
+        ],
+    ));
     if let Ok(conn) = crate::db::open()
         && let Ok((count, first, last)) = crate::db::crash_recurrence(&conn, c)
     {
@@ -673,7 +870,7 @@ fn backtrace_section(c: &crate::db::Crash, include_core: bool) -> String {
     if let Ok(selector) = crate::symbolize::core::selector(c) {
         out.push_str(&format!(
             "Core dump match: {}\n\n",
-            markdown_cell(&selector.join(" "))
+            markdown_cell(&redact::redact_argv(&selector).join(" "))
         ));
     }
     if !include_core {
@@ -684,7 +881,7 @@ fn backtrace_section(c: &crate::db::Crash, include_core: bool) -> String {
     }
     let report = crate::symbolize::for_crash(c, true);
     refine_group(c, &report);
-    out.push_str(&report.render());
+    out.push_str(&redact::redact(&report.render()));
     out
 }
 
@@ -693,31 +890,36 @@ fn crashpad_section(c: &crate::db::Crash) -> String {
     refine_group(c, &report);
     format!(
         "\n## Minidump backtrace (untrusted evidence)\n\n{}",
-        report.render()
+        redact::redact(&report.render())
     )
 }
 
-/// The daemon groups native crashes by (source, exe, signal) because reading
-/// the stack needs the core and consent. Once a stack is in hand, move this
-/// crash into the group for that stack. Best effort: the report still renders.
-fn refine_group(c: &crate::db::Crash, report: &crate::symbolize::Report) {
-    let Some(thread) = report
+/// Computes a refined (non-coarse) signature from a symbolized report for `c`.
+pub(crate) fn refined_signature(
+    c: &crate::db::Crash,
+    report: &crate::symbolize::Report,
+) -> Option<crate::signature::Signature> {
+    let thread = report
         .threads
         .iter()
         .find(|t| t.crashing)
-        .or(report.threads.first())
-    else {
-        return;
-    };
+        .or(report.threads.first())?;
     let signature = crate::signature::compute(&crate::signature::Input {
         source: c.source,
         target: c.exe.as_deref().unwrap_or(&c.program),
         reason: c.signal.as_deref(),
         frames: &thread.frames,
     });
-    if signature.quality == crate::signature::Quality::Coarse {
+    (signature.quality != crate::signature::Quality::Coarse).then_some(signature)
+}
+
+/// The daemon groups native crashes by (source, exe, signal) because reading
+/// the stack needs the core and consent. Once a stack is in hand, move this
+/// crash into the group for that stack. Best effort: the report still renders.
+fn refine_group(c: &crate::db::Crash, report: &crate::symbolize::Report) {
+    let Some(signature) = refined_signature(c, report) else {
         return;
-    }
+    };
     if let Err(error) =
         crate::db::open().and_then(|mut conn| crate::db::regroup_crash(&mut conn, c, &signature))
     {
@@ -729,7 +931,137 @@ fn refine_group(c: &crate::db::Crash, report: &crate::symbolize::Report) {
 fn traceback_section(c: &crate::db::Crash) -> String {
     format!(
         "\n## Parsed traceback (untrusted evidence)\n\n{}",
-        crate::symbolize::for_crash(c, false).render()
+        redact::redact(&crate::symbolize::for_crash(c, false).render())
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageLogKind {
+    Pacman,
+    Dpkg,
+    Dnf,
+}
+
+impl PackageLogKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pacman => "pacman",
+            Self::Dpkg => "dpkg",
+            Self::Dnf => "dnf",
+        }
+    }
+}
+
+fn filter_package_log_lines<'a>(
+    kind: PackageLogKind,
+    data: &'a str,
+    package: Option<&str>,
+) -> Vec<&'a str> {
+    let Some(pkg) = package.filter(|p| !p.is_empty()) else {
+        return Vec::new();
+    };
+    let lines: Vec<&'a str> = match kind {
+        PackageLogKind::Pacman => {
+            let upgraded = format!("[ALPM] upgraded {pkg} (");
+            let installed = format!("[ALPM] installed {pkg} (");
+            data.lines()
+                .filter(|l| l.contains(&upgraded) || l.contains(&installed))
+                .collect()
+        }
+        PackageLogKind::Dpkg => {
+            let upgrade = format!(" upgrade {pkg}");
+            let install = format!(" install {pkg}");
+            data.lines()
+                .filter(|l| dpkg_line_matches(l, &upgrade) || dpkg_line_matches(l, &install))
+                .collect()
+        }
+        PackageLogKind::Dnf => data.lines().filter(|l| dnf_line_matches(l, pkg)).collect(),
+    };
+    let start = lines.len().saturating_sub(20);
+    lines[start..].to_vec()
+}
+
+fn rpm_nevra_name(token: &str) -> Option<&str> {
+    let token = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+    let (before_release, release) = token.rsplit_once('-')?;
+    if release.is_empty() {
+        return None;
+    }
+    let (name, version) = before_release.rsplit_once('-')?;
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+fn dnf_line_matches(line: &str, pkg: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        " Installed: ",
+        " Upgrade: ",
+        " Upgraded: ",
+        " Reinstalled: ",
+        " Downgrade: ",
+        " Downgraded: ",
+        " Installing: ",
+        " Upgrading: ",
+        " Installing ",
+        " Upgrading ",
+        "RPM callback install stop ",
+        "RPM callback upgrade stop ",
+        "RPM callback reinstall stop ",
+        "RPM callback downgrade stop ",
+    ];
+    MARKERS.iter().any(|marker| {
+        line.find(marker).is_some_and(|pos| {
+            let rest = line[pos + marker.len()..].trim_start();
+            let token = rest.split_whitespace().next().unwrap_or("");
+            rpm_nevra_name(token) == Some(pkg)
+        })
+    })
+}
+
+fn dpkg_line_matches(line: &str, needle: &str) -> bool {
+    line.match_indices(needle).any(|(pos, _)| {
+        matches!(
+            line.as_bytes().get(pos + needle.len()),
+            None | Some(b' ' | b':')
+        )
+    })
+}
+
+fn package_updates_section(
+    package: Option<&str>,
+    candidates: &[(PackageLogKind, &Path)],
+) -> String {
+    let mut first_readable_label = None;
+    for &(kind, path) in candidates {
+        if let Ok(data) = std::fs::read_to_string(path) {
+            let label = kind.label();
+            first_readable_label.get_or_insert(label);
+            let lines = filter_package_log_lines(kind, &data, package);
+            if !lines.is_empty() {
+                let safe = redact::redact(&lines.join("\n"));
+                return format!(
+                    "\n## Recent {label} updates for crashing package (untrusted evidence)\n\n{}\n",
+                    crate::util::fenced(&safe, "text")
+                );
+            }
+        }
+    }
+    if let Some(label) = first_readable_label {
+        format!(
+            "\n## Recent {label} updates for crashing package\n\n[no matching package update entries]\n"
+        )
+    } else {
+        "\n## Recent package updates\n\n[no supported package manager log found]\n".to_owned()
+    }
+}
+
+fn markdown_table_row(field: &str, value: &str) -> String {
+    format!(
+        "| {} | {} |\n",
+        markdown_cell(field),
+        markdown_cell(&redact::redact(value))
     )
 }
 
@@ -780,5 +1112,432 @@ mod tests {
         }
         assert!(source_addendum(Source::Oom).contains("do not patch"));
         assert!(source_addendum(Source::Unit).contains("Do not restart"));
+    }
+
+    #[test]
+    fn default_config_parses_and_includes_commented_ollama_example() {
+        let parsed: AgentFile = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(parsed.default, "claude");
+        assert_eq!(parsed.agents.len(), 4);
+        assert!(!parsed.agents.contains_key("ollama"));
+        assert!(DEFAULT_CONFIG.contains("# [agents.ollama]"));
+        assert!(DEFAULT_CONFIG.contains("# cmd = [\"ollama\", \"run\","));
+
+        let uncommented = DEFAULT_CONFIG
+            .replace("# [agents.ollama]", "[agents.ollama]")
+            .replace("# cmd = [\"ollama\"", "cmd = [\"ollama\"");
+        let with_ollama: AgentFile = toml::from_str(&uncommented).unwrap();
+        assert_eq!(with_ollama.agents.len(), 5);
+        assert_eq!(with_ollama.agents["ollama"].cmd[0], "ollama");
+    }
+
+    #[test]
+    fn show_diagnosis_json_formatting() {
+        let row = crate::db::DiagnosisRow {
+            agent: "claude".into(),
+            summary: Some("Cause remains uncertain from the available evidence.".into()),
+            outcome: Some("inconclusive".into()),
+            status: Some("inconclusive".into()),
+            confidence: Some(0.0),
+            classification: Some("unknown".into()),
+            fix_level: Some("none".into()),
+            json: Some(DIAGNOSIS_EXAMPLE.into()),
+        };
+        let rendered = format_diagnosis_json(42, Some(&row)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["crash_id"], 42);
+        assert_eq!(value["agent"], "claude");
+        assert_eq!(value["status"], "inconclusive");
+        assert_eq!(value["confidence"], 0.0);
+        assert_eq!(value["classification"], "unknown");
+        assert_eq!(value["fix_level"], "none");
+        assert!(value["diagnosis"].is_object());
+        assert_eq!(value["diagnosis"]["schema_version"], 1);
+        assert_eq!(value["diagnosis"]["root_cause"]["statement"], "Unknown");
+
+        let without_json = crate::db::DiagnosisRow {
+            agent: "codex".into(),
+            summary: None,
+            outcome: Some("launched".into()),
+            status: None,
+            confidence: None,
+            classification: None,
+            fix_level: None,
+            json: None,
+        };
+        let rendered_none_json = format_diagnosis_json(7, Some(&without_json)).unwrap();
+        let value_none_json: serde_json::Value = serde_json::from_str(&rendered_none_json).unwrap();
+        assert_eq!(value_none_json["crash_id"], 7);
+        assert_eq!(value_none_json["outcome"], "launched");
+        assert!(value_none_json["diagnosis"].is_null());
+
+        let invalid_json_row = crate::db::DiagnosisRow {
+            json: Some("not-valid-json".into()),
+            ..without_json
+        };
+        let rendered_fallback = format_diagnosis_json(8, Some(&invalid_json_row)).unwrap();
+        let value_fallback: serde_json::Value = serde_json::from_str(&rendered_fallback).unwrap();
+        assert_eq!(value_fallback["diagnosis"], "not-valid-json");
+
+        let missing = format_diagnosis_json(99, None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&missing).unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn multi_distro_package_log_filtering_and_fallback() {
+        let pacman_data = "\
+[2025-03-01T10:00:00+0000] [ALPM] installed firefox (135.0-1)
+[2025-03-01T10:01:00+0000] [ALPM] upgraded firefox-esr (128.0-1 -> 128.1-1)
+[2025-03-01T10:02:00+0000] [ALPM] removed firefox (135.0-1)
+[2025-03-01T10:03:00+0000] [ALPM] upgraded firefox (135.0-1 -> 136.0-1)
+";
+        let pacman_hits =
+            filter_package_log_lines(PackageLogKind::Pacman, pacman_data, Some("firefox"));
+        assert_eq!(pacman_hits.len(), 2);
+        assert!(pacman_hits[0].contains("installed firefox (135.0-1)"));
+        assert!(pacman_hits[1].contains("upgraded firefox (135.0-1 -> 136.0-1)"));
+
+        let dpkg_data = "\
+2025-03-01 10:00:00 install firefox:amd64 <none> 135.0-1
+2025-03-01 10:00:01 status installed firefox:amd64 135.0-1
+2025-03-01 10:01:00 upgrade firefox-esr:amd64 128.0-1 128.1-1
+2025-03-01 10:02:00 upgrade firefox:amd64 135.0-1 136.0-1
+2025-03-01 10:03:00 upgrade firefox 136.0-1 136.1-1
+";
+        let dpkg_hits = filter_package_log_lines(PackageLogKind::Dpkg, dpkg_data, Some("firefox"));
+        assert_eq!(dpkg_hits.len(), 3);
+        assert!(dpkg_hits[0].contains("install firefox:amd64"));
+        assert!(dpkg_hits[1].contains("upgrade firefox:amd64"));
+        assert!(dpkg_hits[2].contains("upgrade firefox 136.0-1"));
+
+        assert!(filter_package_log_lines(PackageLogKind::Dpkg, dpkg_data, None).is_empty());
+
+        // Tail cap at 20 lines preserves the most recent entries in chronological order.
+        let many: String = (1..=25)
+            .map(|i| format!("2025-03-01 10:00:{i:02} upgrade app:amd64 {i}.0 {i}.1\n"))
+            .collect();
+        let capped = filter_package_log_lines(PackageLogKind::Dpkg, &many, Some("app"));
+        assert_eq!(capped.len(), 20);
+        assert!(capped[0].contains("6.0 6.1"));
+        assert!(capped[19].contains("25.0 25.1"));
+
+        // Fallback behavior on filesystem paths.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_pacman = dir.path().join("pacman.log");
+        let dpkg_path = dir.path().join("dpkg.log");
+        let missing_dnf5 = dir.path().join("dnf5.log");
+        let missing_dnf_rpm = dir.path().join("dnf.rpm.log");
+        std::fs::write(&dpkg_path, dpkg_data).unwrap();
+
+        let dpkg_section = package_updates_section(
+            Some("firefox"),
+            &[
+                (PackageLogKind::Pacman, &missing_pacman),
+                (PackageLogKind::Dpkg, &dpkg_path),
+                (PackageLogKind::Dnf, &missing_dnf5),
+                (PackageLogKind::Dnf, &missing_dnf_rpm),
+            ],
+        );
+        assert!(dpkg_section.contains("Recent dpkg updates for crashing package"));
+        assert!(dpkg_section.contains("upgrade firefox:amd64 135.0-1 136.0-1"));
+
+        // DNF4 (`dnf.rpm.log`) and DNF5 (`dnf5.log`) support.
+        let dnf_rpm_data = "\
+2025-03-01T10:00:00+0000 INFO --- logging initialized ---
+2025-03-01T10:00:01+0000 SUBDEBUG Installed: firefox-135.0-1.fc41.x86_64
+2025-03-01T10:01:00+0000 SUBDEBUG Upgraded: firefox-esr-128.1-1.fc41.x86_64
+2025-03-01T10:02:00+0000 SUBDEBUG Upgrade: firefox-136.0-1.fc41.x86_64
+2025-03-01T10:03:00+0000 SUBDEBUG Erased: firefox-135.0-1.fc41.x86_64
+";
+        let dnf5_data = "\
+2025-03-02T10:00:00+0000 [123] INFO [libdnf5] RPM callback upgrade start \"firefox-0:137.0-1.fc41.x86_64\" total 100
+2025-03-02T10:00:01+0000 [123] INFO [libdnf5] RPM callback upgrade stop \"firefox-0:137.0-1.fc41.x86_64\" amount 100 total 100
+2025-03-02T10:01:00+0000 [123] INFO [libdnf5] RPM callback install stop \"firefox-esr-0:128.1-1.fc41.x86_64\" amount 50 total 50
+";
+        let dnf_rpm_hits =
+            filter_package_log_lines(PackageLogKind::Dnf, dnf_rpm_data, Some("firefox"));
+        assert_eq!(dnf_rpm_hits.len(), 2);
+        assert!(dnf_rpm_hits[0].contains("Installed: firefox-135.0-1.fc41.x86_64"));
+        assert!(dnf_rpm_hits[1].contains("Upgrade: firefox-136.0-1.fc41.x86_64"));
+
+        let dnf5_hits = filter_package_log_lines(PackageLogKind::Dnf, dnf5_data, Some("firefox"));
+        assert_eq!(dnf5_hits.len(), 1);
+        assert!(
+            dnf5_hits[0].contains("RPM callback upgrade stop \"firefox-0:137.0-1.fc41.x86_64\"")
+        );
+
+        let dnf_rpm_path = dir.path().join("dnf.rpm.log");
+        let dnf5_path = dir.path().join("dnf5.log");
+        std::fs::write(&dnf_rpm_path, dnf_rpm_data).unwrap();
+        let dnf_rpm_section = package_updates_section(
+            Some("firefox"),
+            &[
+                (PackageLogKind::Pacman, &missing_pacman),
+                (PackageLogKind::Dpkg, &dir.path().join("no-dpkg.log")),
+                (PackageLogKind::Dnf, &dnf5_path),
+                (PackageLogKind::Dnf, &dnf_rpm_path),
+            ],
+        );
+        assert!(dnf_rpm_section.contains("Recent dnf updates for crashing package"));
+        assert!(dnf_rpm_section.contains("Upgrade: firefox-136.0-1.fc41.x86_64"));
+
+        std::fs::write(&dnf5_path, dnf5_data).unwrap();
+        let dnf5_section = package_updates_section(
+            Some("firefox"),
+            &[
+                (PackageLogKind::Pacman, &missing_pacman),
+                (PackageLogKind::Dpkg, &dir.path().join("no-dpkg.log")),
+                (PackageLogKind::Dnf, &dnf5_path),
+                (PackageLogKind::Dnf, &dnf_rpm_path),
+            ],
+        );
+        assert!(dnf5_section.contains("Recent dnf updates for crashing package"));
+        assert!(dnf5_section.contains("firefox-0:137.0-1.fc41.x86_64"));
+
+        let missing_dpkg = dir.path().join("no-dpkg.log");
+        let missing_section = package_updates_section(
+            Some("firefox"),
+            &[
+                (PackageLogKind::Pacman, &missing_pacman),
+                (PackageLogKind::Dpkg, &missing_dpkg),
+                (PackageLogKind::Dnf, &dir.path().join("no-dnf5.log")),
+                (PackageLogKind::Dnf, &dir.path().join("no-dnf-rpm.log")),
+            ],
+        );
+        assert!(missing_section.contains("## Recent package updates"));
+        assert!(!missing_section.contains("/var/log/pacman.log"));
+    }
+
+    #[test]
+    fn template_substitution_is_single_pass() {
+        assert_eq!(
+            substitute_template("{prompt}", "inspect {dir} and {prompt}", "/tmp/bundle"),
+            "inspect {dir} and {prompt}"
+        );
+        assert_eq!(
+            substitute_template(
+                "--dir={dir} --msg={prompt}",
+                "keep {dir} literal",
+                "/tmp/{prompt}"
+            ),
+            "--dir=/tmp/{prompt} --msg=keep {dir} literal"
+        );
+    }
+
+    #[test]
+    fn systemd_user_session_detection_requires_reachable_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+
+        // Neither XDG_RUNTIME_DIR nor DBUS_SESSION_BUS_ADDRESS -> false without probing.
+        let mut probed = false;
+        assert!(!has_systemd_user_session_with(None, None, || {
+            probed = true;
+            true
+        }));
+        assert!(!probed);
+        assert!(!has_systemd_user_session_with(
+            Some(std::path::PathBuf::new()),
+            Some(std::ffi::OsString::new()),
+            || {
+                probed = true;
+                true
+            }
+        ));
+        assert!(!probed);
+
+        // DBUS_SESSION_BUS_ADDRESS alone does NOT select systemd-run when manager is unreachable.
+        assert!(!has_systemd_user_session_with(
+            Some(runtime.clone()),
+            Some("unix:path=/tmp/non-systemd-dbus".into()),
+            || false,
+        ));
+        assert!(!has_systemd_user_session_with(
+            None,
+            Some("unix:path=/tmp/non-systemd-dbus".into()),
+            || false,
+        ));
+
+        // DBUS_SESSION_BUS_ADDRESS selects scope when systemd user manager probe succeeds.
+        assert!(has_systemd_user_session_with(
+            None,
+            Some("unix:path=/run/user/1000/bus".into()),
+            || true,
+        ));
+
+        // A stale/non-socket file at XDG_RUNTIME_DIR/systemd/private does not count as reachable.
+        std::fs::create_dir_all(runtime.join("systemd")).unwrap();
+        let private_path = runtime.join("systemd/private");
+        std::fs::write(&private_path, b"").unwrap();
+        assert!(!has_systemd_user_session_with(
+            Some(runtime.clone()),
+            None,
+            || false,
+        ));
+        std::fs::remove_file(&private_path).unwrap();
+
+        // A live listening socket at XDG_RUNTIME_DIR/systemd/private proves reachability directly.
+        let _listener = std::os::unix::net::UnixListener::bind(&private_path).unwrap();
+        let mut probed = false;
+        assert!(has_systemd_user_session_with(
+            Some(runtime.clone()),
+            None,
+            || {
+                probed = true;
+                false
+            }
+        ));
+        assert!(!probed);
+
+        // Verify probe_systemd_user_manager handles success and failure exits.
+        let ok_script = dir.path().join("systemctl-ok");
+        let fail_script = dir.path().join("systemctl-fail");
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\nexit 0\\n' > \"$1\" && chmod 755 \"$1\" && \
+                 printf '#!/bin/sh\\nexit 1\\n' > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(&ok_script)
+            .arg(&fail_script)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(probe_systemd_user_manager(&ok_script));
+        assert!(!probe_systemd_user_manager(&fail_script));
+
+        // A hung systemctl probe must time out, be terminated and reaped, and fall back.
+        let pid_file = dir.path().join("hang.pid");
+        let hang_script = dir.path().join("systemctl-hang");
+        let hang_body = format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        );
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &hang_body,
+            ])
+            .arg(&hang_script)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let started = std::time::Instant::now();
+        let reachable =
+            has_systemd_user_session_with(None, Some("unix:path=/tmp/stalled-dbus".into()), || {
+                probe_systemd_user_manager_with_timeout(
+                    &hang_script,
+                    std::time::Duration::from_millis(300),
+                )
+            });
+        assert!(!reachable);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "hung systemd user-manager probe exceeded deadline: {:?}",
+            started.elapsed()
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("hung probe should have recorded its pid before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 0);
+        // SAFETY: signal 0 only checks whether `pid` still exists (including as a zombie).
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(
+            alive, -1,
+            "timed-out probe process was not terminated/reaped"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "timed-out probe process should be fully reaped"
+        );
+    }
+
+    #[test]
+    fn markdown_table_row_redacts_without_corrupting_table_or_entities() {
+        // Values ending in secret key prefixes must not cause redaction to eat the closing `|`.
+        for tricky in ["password:", "token="] {
+            let row = markdown_table_row("Program", tricky);
+            assert_eq!(row, format!("| Program | {tricky} |\n"));
+        }
+
+        let auth_no_token = markdown_table_row("Program", "Authorization: Bearer");
+        assert!(auth_no_token.starts_with("| Program | "), "{auth_no_token}");
+        assert!(
+            auth_no_token.ends_with(" |\n"),
+            "closing pipe corrupted: {auth_no_token}"
+        );
+
+        let auth_with_token = markdown_table_row("Program", "Authorization: Bearer supersecret");
+        assert_eq!(
+            auth_with_token,
+            "| Program | Authorization: Bearer [REDACTED] |\n"
+        );
+
+        // Secrets next to newlines or pipes are redacted cleanly before markdown escaping.
+        let row = markdown_table_row("Program", "password=supersecret\nnext|col");
+        assert_eq!(row, "| Program | password=[REDACTED]&#10;next\\|col |\n");
+    }
+
+    #[test]
+    fn fix_launched_run_does_not_import_prior_diagnosis_while_background_diagnosis_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_at(&dir.path().join("mend.db")).unwrap();
+        let crash_id = crate::db::insert_crash(
+            &conn,
+            &crate::db::Crash {
+                time: 1_700_000_000,
+                source: Source::Wrapper,
+                program: "demo".into(),
+                exit_code: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let bundle_dir = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        let valid_json = DIAGNOSIS_EXAMPLE.replace("\"inconclusive\"", "\"diagnosed\"");
+        std::fs::write(bundle_dir.join("diagnosis.json"), &valid_json).unwrap();
+
+        // 1. Ordinary background diagnosis (`launched`) imports the valid result.
+        crate::db::insert_diagnosis(&conn, crash_id, "claude", "launched").unwrap();
+        assert!(try_import_valid_diagnosis(&conn, crash_id, "claude", &bundle_dir).unwrap());
+        let imported = crate::db::get_diagnosis(&conn, crash_id).unwrap().unwrap();
+        assert_eq!(imported.outcome.as_deref(), Some("diagnosed"));
+        assert_eq!(imported.status.as_deref(), Some("diagnosed"));
+
+        // 2. Subsequent `debug --fix` (`fix-launched`) leaves the input diagnosis.json on disk
+        //    and must NOT import it via either `try_import_valid_diagnosis` or `show_diagnosis_cmd`.
+        crate::db::insert_diagnosis(&conn, crash_id, "codex", "fix-launched").unwrap();
+        assert!(!try_import_valid_diagnosis(&conn, crash_id, "codex", &bundle_dir).unwrap());
+        let shown = sync_diagnosis_for_show(&conn, crash_id, &bundle_dir, || Ok("claude".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.agent, "codex");
+        assert_eq!(shown.outcome.as_deref(), Some("fix-launched"));
+        assert!(shown.status.is_none());
+        assert!(shown.json.is_none());
+
+        // 3. Failed `debug --fix` (`agent-failed`) must also not be overwritten by prior diagnosis.json.
+        let fix_row =
+            crate::db::insert_diagnosis(&conn, crash_id, "codex", "fix-launched").unwrap();
+        crate::db::record_agent_failure(&conn, fix_row, "exit status: 42").unwrap();
+        assert!(!try_import_valid_diagnosis(&conn, crash_id, "codex", &bundle_dir).unwrap());
+        let failed = sync_diagnosis_for_show(&conn, crash_id, &bundle_dir, || Ok("claude".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.outcome.as_deref(), Some("agent-failed"));
+        assert_eq!(failed.status.as_deref(), Some("agent-failed"));
     }
 }

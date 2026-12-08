@@ -9,6 +9,10 @@ license = "MIT"
 name = "mend"
 path = "src/main.rs"
 
+[features]
+default = ["systemd"]
+systemd = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }

@@ -31,6 +31,7 @@ impl Fixture {
         command
             .env("HOME", root.join("home"))
             .env("MEND_HOME", state)
+            .env("MEND_NO_NOTIFY", "1")
             .env("MEND_SYSTEM_DIR", root.join("system"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))

@@ -27,6 +27,10 @@ pub fn data_dir() -> PathBuf {
 
 /// Root-owned state used to authorize and back up privileged patch applies.
 pub fn system_dir() -> PathBuf {
+    #[cfg(not(test))]
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from("/var/lib/mend");
+    }
     std::env::var_os("MEND_SYSTEM_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/mend"))

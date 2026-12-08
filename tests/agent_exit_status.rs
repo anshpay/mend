@@ -58,6 +58,7 @@ esac"#,
         command
             .args(args)
             .env("MEND_HOME", root.join("mend"))
+            .env("MEND_NO_NOTIFY", "1")
             .env("MEND_SYSTEM_DIR", root.join("system"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
@@ -204,5 +205,16 @@ fn asynchronous_launch_returns_before_agent_finishes() {
         assert!(std::time::Instant::now() < deadline, "agent did not finish");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let report = fixture.run(&["report", "1"], "");
+    assert!(report.status.success(), "{report:?}");
+    let report_md = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        report_md.contains("- **Status**: `inconclusive`"),
+        "{report_md}"
+    );
+    assert!(
+        report_md.contains("Cause remains uncertain from the available evidence."),
+        "{report_md}"
+    );
     assert!(fixture.status().contains("Status: inconclusive"));
 }
