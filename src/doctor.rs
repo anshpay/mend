@@ -45,21 +45,6 @@ const TERMINALS: &[&str] = &[
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 
-const DEFAULT_AGENTS_CONFIG: &str = r#"default = "claude"
-
-[agents.claude]
-cmd = ["claude", "{prompt}"]
-
-[agents.codex]
-cmd = ["codex", "{prompt}"]
-
-[agents.opencode]
-cmd = ["opencode", "--prompt", "{prompt}"]
-
-[agents.gemini]
-cmd = ["gemini", "-i", "{prompt}"]
-"#;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
     pub name: String,
@@ -649,7 +634,7 @@ fn check_agents(path: &Path) -> Check {
     let (content, using_defaults) = match fs::read_to_string(path) {
         Ok(text) => (text, false),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            (DEFAULT_AGENTS_CONFIG.to_owned(), true)
+            (crate::agent::DEFAULT_CONFIG.to_owned(), true)
         }
         Err(err) => {
             return Check::fail(
@@ -674,7 +659,7 @@ fn check_agents(path: &Path) -> Check {
             ),
         );
     }
-    let total = config.agents.len();
+    let mut total = config.agents.len();
     let mut installed = Vec::new();
     for (name, spec) in &config.agents {
         let Some(bin) = spec.cmd.first().filter(|s| !s.is_empty()) else {
@@ -682,6 +667,20 @@ fn check_agents(path: &Path) -> Check {
         };
         if is_executable_on_path(bin) {
             installed.push(name.as_str());
+        }
+    }
+    if using_defaults {
+        for extra in crate::agent::EXTRA_KNOWN_AGENTS {
+            if config.agents.contains_key(extra.name) {
+                continue;
+            }
+            total += 1;
+            let Some(bin) = extra.cmd.first().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if is_executable_on_path(bin) {
+                installed.push(extra.name);
+            }
         }
     }
     let source = if using_defaults {

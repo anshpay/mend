@@ -2,7 +2,7 @@
 
 pub(crate) mod redact;
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 
@@ -10,7 +10,7 @@ use crate::db::Source;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_CONFIG: &str = r#"default = "claude"
+pub(crate) const DEFAULT_CONFIG: &str = r#"default = "claude"
 
 [agents.claude]
 cmd = ["claude", "{prompt}"]
@@ -29,13 +29,77 @@ cmd = ["gemini", "-i", "{prompt}"]
 # cmd = ["ollama", "run", "qwen2.5-coder", "{prompt}"]
 "#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KnownAgent {
+    pub name: &'static str,
+    pub cmd: &'static [&'static str],
+    pub terminal: bool,
+}
+
+pub(crate) const BUILTIN_AGENTS: &[KnownAgent] = &[
+    KnownAgent {
+        name: "claude",
+        cmd: &["claude", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "codex",
+        cmd: &["codex", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "opencode",
+        cmd: &["opencode", "--prompt", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "gemini",
+        cmd: &["gemini", "-i", "{prompt}"],
+        terminal: true,
+    },
+];
+
+/// Additional well-known AI coding CLIs probed during first-run setup.
+pub(crate) const EXTRA_KNOWN_AGENTS: &[KnownAgent] = &[
+    KnownAgent {
+        name: "copilot",
+        cmd: &["copilot", "-i", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "qwen",
+        cmd: &["qwen", "-i", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "kiro-cli",
+        cmd: &["kiro-cli", "chat", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "goose",
+        cmd: &["goose", "run", "--interactive", "--text", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "aider",
+        cmd: &["aider", "--message", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "amp",
+        cmd: &["amp", "-x", "{prompt}"],
+        terminal: false,
+    },
+];
+
 #[derive(Debug, Deserialize)]
 struct AgentFile {
     default: String,
     agents: std::collections::BTreeMap<String, AgentConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct AgentConfig {
     cmd: Vec<String>,
     #[serde(default = "default_terminal")]
@@ -46,11 +110,10 @@ fn default_terminal() -> bool {
     true
 }
 
-fn read_agents() -> Result<AgentFile> {
-    let path = crate::paths::agents_toml();
-    let content = match std::fs::read_to_string(&path) {
-        Ok(value) => value,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
+fn read_agents_with_source(path: &Path) -> Result<(AgentFile, bool)> {
+    let (content, using_defaults) = match std::fs::read_to_string(path) {
+        Ok(value) => (value, false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (DEFAULT_CONFIG.to_owned(), true),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let file: AgentFile = toml::from_str(&content).context("parse agents.toml")?;
@@ -62,23 +125,331 @@ fn read_agents() -> Result<AgentFile> {
             bail!("agent {name:?} must have a non-empty cmd");
         }
     }
-    Ok(file)
+    Ok((file, using_defaults))
+}
+
+fn read_agents() -> Result<AgentFile> {
+    Ok(read_agents_with_source(&crate::paths::agents_toml())?.0)
+}
+
+fn is_interactive_tty() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+fn agents_toml_missing(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+/// Atomically create `path` with `0o600` permissions if it does not already exist.
+/// Returns `Ok(true)` if created, `Ok(false)` if another file or symlink already exists at `path`.
+fn write_agents_config_noclobber(path: &Path, content: &str) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create directory {}", parent.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temporary config in {}", parent.display()))?;
+    temp.as_file_mut()
+        .write_all(content.as_bytes())
+        .with_context(|| format!("write temporary config in {}", parent.display()))?;
+    temp.as_file_mut().flush()?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.error).with_context(|| format!("persist {}", path.display())),
+    }
+}
+
+fn all_known_agents() -> impl Iterator<Item = (KnownAgent, bool)> {
+    BUILTIN_AGENTS
+        .iter()
+        .copied()
+        .map(|agent| (agent, false))
+        .chain(
+            EXTRA_KNOWN_AGENTS
+                .iter()
+                .copied()
+                .map(|agent| (agent, true)),
+        )
+}
+
+fn detect_installed_agents_with(is_installed: impl Fn(&str) -> bool) -> Vec<(KnownAgent, bool)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    for (agent, is_extra) in all_known_agents() {
+        if !seen.insert(agent.name) {
+            continue;
+        }
+        if agent
+            .cmd
+            .first()
+            .is_some_and(|bin| !bin.is_empty() && is_installed(bin))
+        {
+            found.push((agent, is_extra));
+        }
+    }
+    found
+}
+
+fn format_toml_agent_table(name: &str, cmd: &[&str], terminal: bool) -> String {
+    let table_key = if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        name.to_owned()
+    } else {
+        toml::Value::String(name.to_owned()).to_string()
+    };
+    let quoted_cmd: Vec<String> = cmd
+        .iter()
+        .map(|part| toml::Value::String((*part).to_owned()).to_string())
+        .collect();
+    let mut block = format!(
+        "\n[agents.{table_key}]\ncmd = [{}]\n",
+        quoted_cmd.join(", ")
+    );
+    if !terminal {
+        block.push_str("terminal = false\n");
+    }
+    block
+}
+
+fn render_initial_agents_config(
+    default_name: &str,
+    installed_extras: &[KnownAgent],
+) -> Result<String> {
+    if default_name.is_empty() {
+        bail!("default agent name cannot be empty");
+    }
+    let default_toml = toml::Value::String(default_name.to_owned()).to_string();
+    let mut out = format!("default = {default_toml}\n");
+    let mut written = std::collections::BTreeSet::new();
+
+    for agent in BUILTIN_AGENTS {
+        if written.insert(agent.name) {
+            out.push_str(&format_toml_agent_table(
+                agent.name,
+                agent.cmd,
+                agent.terminal,
+            ));
+        }
+    }
+    for agent in installed_extras {
+        if !agent.name.is_empty() && written.insert(agent.name) {
+            out.push_str(&format_toml_agent_table(
+                agent.name,
+                agent.cmd,
+                agent.terminal,
+            ));
+        }
+    }
+    if !written.contains(default_name) {
+        bail!("default agent {default_name:?} is not present in rendered config");
+    }
+    if !written.contains("ollama") {
+        out.push_str(
+            "\n# Local / offline model example (uncomment and set default = \"ollama\" to use):\n\
+             # [agents.ollama]\n\
+             # cmd = [\"ollama\", \"run\", \"qwen2.5-coder\", \"{prompt}\"]\n",
+        );
+    }
+    Ok(out)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstRunOutcome {
+    Saved(String),
+    KeptExisting,
+    FallbackDefaults,
+}
+
+fn prompt_first_run_agent_with(
+    path: &Path,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    is_installed: impl Fn(&str) -> bool,
+    allow_empty_fallback: bool,
+) -> Result<FirstRunOutcome> {
+    let detected = detect_installed_agents_with(is_installed);
+    if detected.is_empty() {
+        if allow_empty_fallback {
+            if write_agents_config_noclobber(path, DEFAULT_CONFIG)? {
+                writeln!(
+                    writer,
+                    "No supported AI CLI found on PATH; wrote starter config to {}. Edit it to configure your agent.",
+                    path.display()
+                )?;
+                return Ok(FirstRunOutcome::FallbackDefaults);
+            }
+            writeln!(
+                writer,
+                "{} already exists; keeping existing configuration.",
+                path.display()
+            )?;
+            return Ok(FirstRunOutcome::KeptExisting);
+        }
+        let checked: Vec<&str> = all_known_agents().map(|(a, _)| a.name).collect();
+        bail!(
+            "no supported AI CLI found on PATH (checked {}). Install one or configure {}",
+            checked.join(", "),
+            path.display()
+        );
+    }
+
+    writeln!(
+        writer,
+        "First-time setup: detected installed AI CLI agents:"
+    )?;
+    for (idx, (agent, _)) in detected.iter().enumerate() {
+        writeln!(
+            writer,
+            "  {}) {:<10} [{}]",
+            idx + 1,
+            agent.name,
+            agent.cmd.join(" ")
+        )?;
+    }
+
+    let range_hint = if detected.len() == 1 {
+        "[1]".to_owned()
+    } else {
+        format!("[1-{}]", detected.len())
+    };
+    let chosen = loop {
+        write!(writer, "Choose default agent {range_hint} (default 1): ")?;
+        writer.flush()?;
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            writeln!(writer)?;
+            bail!("agent selection cancelled");
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break detected[0].0.name.to_owned();
+        }
+        if let Ok(choice) = trimmed.parse::<usize>()
+            && (1..=detected.len()).contains(&choice)
+        {
+            break detected[choice - 1].0.name.to_owned();
+        }
+        if let Some((agent, _)) = detected
+            .iter()
+            .find(|(agent, _)| agent.name.eq_ignore_ascii_case(trimmed))
+        {
+            break agent.name.to_owned();
+        }
+        writeln!(
+            writer,
+            "Invalid selection {trimmed:?}. Enter a number from 1 to {} or an agent name.",
+            detected.len()
+        )?;
+    };
+
+    let extras: Vec<KnownAgent> = detected
+        .into_iter()
+        .filter(|(_, is_extra)| *is_extra)
+        .map(|(agent, _)| agent)
+        .collect();
+    let rendered = render_initial_agents_config(&chosen, &extras)?;
+    if write_agents_config_noclobber(path, &rendered)? {
+        writeln!(
+            writer,
+            "Saved default agent {:?} to {}.",
+            chosen,
+            path.display()
+        )?;
+        Ok(FirstRunOutcome::Saved(chosen))
+    } else {
+        writeln!(
+            writer,
+            "{} already exists; keeping existing configuration.",
+            path.display()
+        )?;
+        Ok(FirstRunOutcome::KeptExisting)
+    }
+}
+
+fn ensure_first_run_agent_config(allow_empty_fallback: bool) -> Result<()> {
+    let path = crate::paths::agents_toml();
+    if !agents_toml_missing(&path)? || !is_interactive_tty() {
+        return Ok(());
+    }
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    prompt_first_run_agent_with(
+        &path,
+        &mut reader,
+        &mut stdout,
+        |bin| crate::util::which(bin).is_some(),
+        allow_empty_fallback,
+    )?;
+    Ok(())
+}
+
+fn resolve_agent_for_launch_at(
+    path: &Path,
+    agent: Option<&str>,
+    ensure_first_run: impl FnOnce() -> Result<()>,
+) -> Result<(String, AgentConfig)> {
+    if agent.is_none() {
+        ensure_first_run()?;
+    }
+    let (config, using_defaults) = read_agents_with_source(path)?;
+    let name = agent.unwrap_or(&config.default);
+    let spec = if let Some(spec) = config.agents.get(name) {
+        spec.clone()
+    } else if using_defaults
+        && let Some(extra) = EXTRA_KNOWN_AGENTS.iter().find(|extra| extra.name == name)
+    {
+        AgentConfig {
+            cmd: extra.cmd.iter().map(|s| (*s).to_owned()).collect(),
+            terminal: extra.terminal,
+        }
+    } else {
+        bail!("unknown agent {name:?}");
+    };
+    if spec.cmd.is_empty() || spec.cmd[0].is_empty() {
+        bail!("agent {name:?} must have a non-empty cmd");
+    }
+    Ok((name.to_owned(), spec))
+}
+
+fn resolve_agent_for_launch(agent: Option<&str>) -> Result<(String, AgentConfig)> {
+    resolve_agent_for_launch_at(&crate::paths::agents_toml(), agent, || {
+        ensure_first_run_agent_config(false)
+    })
 }
 
 pub fn list_agents(init: bool) -> Result<()> {
     let path = crate::paths::agents_toml();
-    if init && !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => file.write_all(DEFAULT_CONFIG.as_bytes())?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+    if init && agents_toml_missing(&path)? {
+        if is_interactive_tty() {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stdout = io::stdout();
+            prompt_first_run_agent_with(
+                &path,
+                &mut reader,
+                &mut stdout,
+                |bin| crate::util::which(bin).is_some(),
+                true,
+            )?;
+        } else {
+            write_agents_config_noclobber(&path, DEFAULT_CONFIG)?;
         }
     }
     let config = read_agents()?;
@@ -214,8 +585,9 @@ fn has_systemd_user_session_with(
     probe_manager()
 }
 
-fn launch_scoped(
-    agent: Option<&str>,
+fn launch_scoped_resolved(
+    name: &str,
+    spec: &AgentConfig,
     prompt: &str,
     cwd: &Path,
     wait: bool,
@@ -229,7 +601,7 @@ fn launch_scoped(
     } else {
         None
     };
-    launch_inner(agent, prompt, cwd, wait, unit.as_deref())
+    launch_resolved(name, spec, prompt, cwd, wait, unit.as_deref())
 }
 
 fn launch_inner(
@@ -239,12 +611,18 @@ fn launch_inner(
     wait: bool,
     unit: Option<&str>,
 ) -> Result<String> {
-    let config = read_agents()?;
-    let name = agent.unwrap_or(&config.default);
-    let spec = config
-        .agents
-        .get(name)
-        .with_context(|| format!("unknown agent {name:?}"))?;
+    let (name, spec) = resolve_agent_for_launch(agent)?;
+    launch_resolved(&name, &spec, prompt, cwd, wait, unit)
+}
+
+fn launch_resolved(
+    name: &str,
+    spec: &AgentConfig,
+    prompt: &str,
+    cwd: &Path,
+    wait: bool,
+    unit: Option<&str>,
+) -> Result<String> {
     let cwd_str = cwd.to_string_lossy();
     let argv: Vec<String> = spec
         .cmd
@@ -274,8 +652,7 @@ fn launch_inner(
         &scoped_argv
     };
 
-    let interactive =
-        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let interactive = is_interactive_tty();
     if interactive || !spec.terminal {
         let mut child = Command::new(&argv[0])
             .args(&argv[1..])
@@ -328,17 +705,57 @@ pub fn debug(
     // Only core dumps carry core-derived data worth gating on consent.
     let allow_core = crash.source == Source::Coredump && (include_core || ask_core_consent()?);
     let dir = crate::paths::bundles_dir().join(id.to_string());
-    let agent_name = {
-        let _bundle_lock = crate::gc::lock_bundles(&crate::paths::data_dir())?;
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("create bundle {}", dir.display()))?;
+    let data_dir = crate::paths::data_dir();
+    debug_with(
+        &conn,
+        &crash,
+        &data_dir,
+        &dir,
+        allow_core,
+        no_launch,
+        fix,
+        wait,
+        || resolve_agent_for_launch(agent),
+        |agent_name, spec, prompt, cwd, wait, crash_id| {
+            launch_scoped_resolved(agent_name, spec, prompt, cwd, wait, crash_id)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn debug_with<R, L>(
+    conn: &rusqlite::Connection,
+    crash: &crate::db::Crash,
+    data_dir: &Path,
+    dir: &Path,
+    allow_core: bool,
+    no_launch: bool,
+    fix: bool,
+    wait: bool,
+    resolve_agent: R,
+    launch_agent: L,
+) -> Result<()>
+where
+    R: FnOnce() -> Result<(String, AgentConfig)>,
+    L: FnOnce(&str, &AgentConfig, &str, &Path, bool, i64) -> Result<String>,
+{
+    let resolved = if no_launch {
+        None
+    } else {
+        // Resolve agent (including interactive first-run setup if needed) before
+        // taking the bundle lock, mutating the bundle directory, or inserting a DB row.
+        Some(resolve_agent()?)
+    };
+    {
+        let _bundle_lock = crate::gc::lock_bundles(data_dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("create bundle {}", dir.display()))?;
         if fix {
-            let diagnosis = read_diagnosis(&dir)?;
+            let diagnosis = read_diagnosis(dir)?;
             if diagnosis.status != DiagnosisStatus::Diagnosed {
                 bail!("fix phase requires a diagnosis with status diagnosed");
             }
         }
-        let report = make_crash_report(&crash, allow_core);
+        let report = make_crash_report(crash, allow_core);
         std::fs::write(dir.join("crash.md"), report)?;
         std::fs::write(dir.join("diagnosis.example.json"), DIAGNOSIS_EXAMPLE)?;
         let instructions = if fix {
@@ -353,8 +770,6 @@ pub fn debug(
             println!("{}", dir.display());
             return Ok(());
         }
-        let config = read_agents()?;
-        let agent_name = agent.unwrap_or(&config.default).to_owned();
         if !fix {
             // A result left by an earlier run must not be imported as this run's.
             match std::fs::remove_file(dir.join("diagnosis.json")) {
@@ -364,18 +779,18 @@ pub fn debug(
                 _ => {}
             }
         }
-        agent_name
-    };
+    }
+    let (agent_name, spec) = resolved.expect("agent resolved for launched debug run");
     let outcome = if fix { "fix-launched" } else { "launched" };
-    let row = crate::db::insert_diagnosis(&conn, id, &agent_name, outcome)?;
+    let row = crate::db::insert_diagnosis(conn, crash.id, &agent_name, outcome)?;
     let prompt = if fix {
         "Read diagnosis.json, crash.md, and INSTRUCTIONS.md in this directory. Follow the fix instructions."
     } else {
         "Investigate the crash described in crash.md in this directory. Follow INSTRUCTIONS.md."
     };
-    if let Err(error) = launch_scoped(agent, prompt, &dir, wait, id) {
+    if let Err(error) = launch_agent(&agent_name, &spec, prompt, dir, wait, crash.id) {
         let message = format!("{error:#}");
-        crate::db::record_agent_failure(&conn, row, &message)?;
+        crate::db::record_agent_failure(conn, row, &message)?;
         if !fix {
             // Whatever a failed run left behind is not a result; keep it for
             // inspection but out of reach of `mend diagnoses` and `--fix`.
@@ -388,7 +803,7 @@ pub fn debug(
         return Err(error);
     }
     if wait && !fix {
-        import_diagnosis(&conn, id, &agent_name, &dir)?;
+        import_diagnosis(conn, crash.id, &agent_name, dir)?;
     }
     Ok(())
 }
@@ -691,7 +1106,7 @@ pub fn show_diagnosis_cmd(id: i64, json: bool) -> Result<()> {
 }
 
 fn ask_core_consent() -> Result<bool> {
-    if unsafe { libc::isatty(libc::STDIN_FILENO) != 1 } {
+    if !io::stdin().is_terminal() {
         return Ok(false);
     }
     eprint!("Include core-dump-derived backtrace data in the agent bundle? [y/N] ");
@@ -1539,5 +1954,291 @@ mod tests {
             .unwrap();
         assert_eq!(failed.outcome.as_deref(), Some("agent-failed"));
         assert_eq!(failed.status.as_deref(), Some("agent-failed"));
+    }
+
+    #[test]
+    fn default_config_and_known_agents_stay_in_sync_and_valid() {
+        let parsed: AgentFile = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(parsed.default, "claude");
+        assert_eq!(parsed.agents.len(), BUILTIN_AGENTS.len());
+        for agent in BUILTIN_AGENTS {
+            let spec = parsed
+                .agents
+                .get(agent.name)
+                .unwrap_or_else(|| panic!("missing builtin {}", agent.name));
+            let expected_cmd: Vec<String> = agent.cmd.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(spec.cmd, expected_cmd);
+            assert_eq!(spec.terminal, agent.terminal);
+        }
+
+        // Round-trip every EXTRA_KNOWN_AGENTS entry through render_initial_agents_config + TOML parsing.
+        let rendered = render_initial_agents_config("copilot", EXTRA_KNOWN_AGENTS).unwrap();
+        let full: AgentFile = toml::from_str(&rendered).unwrap();
+        assert_eq!(full.default, "copilot");
+        for extra in EXTRA_KNOWN_AGENTS {
+            let spec = full
+                .agents
+                .get(extra.name)
+                .unwrap_or_else(|| panic!("missing extra {}", extra.name));
+            let expected_cmd: Vec<String> = extra.cmd.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(spec.cmd, expected_cmd);
+            assert_eq!(spec.terminal, extra.terminal);
+        }
+        // Quoted table keys work for names with special characters.
+        let special = format_toml_agent_table("my.custom agent", &["my-bin", "{prompt}"], false);
+        let with_special = format!("default = \"my.custom agent\"\n{special}");
+        let parsed_special: AgentFile = toml::from_str(&with_special).unwrap();
+        assert_eq!(parsed_special.default, "my.custom agent");
+        assert!(!parsed_special.agents["my.custom agent"].terminal);
+    }
+
+    #[test]
+    fn first_run_prompt_lists_installed_clis_and_saves_choice_with_0600_perms() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents.toml");
+        let mut input = std::io::Cursor::new(b"0\n99\n   2  \n");
+        let mut output = Vec::new();
+        let outcome = prompt_first_run_agent_with(
+            &path,
+            &mut input,
+            &mut output,
+            |bin| matches!(bin, "claude" | "codex" | "aider"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome, FirstRunOutcome::Saved("codex".into()));
+
+        let rendered_out = String::from_utf8(output).unwrap();
+        assert!(rendered_out.contains("1) claude"));
+        assert!(rendered_out.contains("2) codex"));
+        assert!(rendered_out.contains("3) aider"));
+        assert!(rendered_out.contains("Choose default agent [1-3] (default 1): "));
+        assert!(rendered_out.contains("Invalid selection \"0\""));
+        assert!(rendered_out.contains("Invalid selection \"99\""));
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let parsed: AgentFile = toml::from_str(&saved).unwrap();
+        assert_eq!(parsed.default, "codex");
+        assert!(parsed.agents.contains_key("aider"));
+        assert_eq!(parsed.agents["aider"].cmd[0], "aider");
+    }
+
+    #[test]
+    fn first_run_prompt_accepts_enter_case_insensitive_name_and_single_option_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path1 = dir.path().join("a1.toml");
+        let mut input1 = std::io::Cursor::new(b"\n");
+        let mut out1 = Vec::new();
+        let outcome1 = prompt_first_run_agent_with(
+            &path1,
+            &mut input1,
+            &mut out1,
+            |bin| bin == "opencode",
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome1, FirstRunOutcome::Saved("opencode".into()));
+        let rendered1 = String::from_utf8(out1).unwrap();
+        assert!(rendered1.contains("Choose default agent [1] (default 1): "));
+        let parsed1: AgentFile = toml::from_str(&std::fs::read_to_string(&path1).unwrap()).unwrap();
+        assert_eq!(parsed1.default, "opencode");
+
+        let path2 = dir.path().join("a2.toml");
+        let mut input2 = std::io::Cursor::new(b"  COPILOT \n");
+        let mut out2 = Vec::new();
+        let outcome2 = prompt_first_run_agent_with(
+            &path2,
+            &mut input2,
+            &mut out2,
+            |bin| matches!(bin, "opencode" | "copilot"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome2, FirstRunOutcome::Saved("copilot".into()));
+        let parsed2: AgentFile = toml::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+        assert_eq!(parsed2.default, "copilot");
+        assert!(parsed2.agents.contains_key("copilot"));
+    }
+
+    #[test]
+    fn first_run_prompt_cancels_on_eof_without_writing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents.toml");
+        let mut input = std::io::Cursor::new(b"");
+        let mut out = Vec::new();
+        let err =
+            prompt_first_run_agent_with(&path, &mut input, &mut out, |bin| bin == "claude", false)
+                .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn first_run_prompt_handles_zero_clis_and_already_exists_race() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Hard error when launching an agent with no CLI installed.
+        let path1 = dir.path().join("no-cli.toml");
+        let mut input1 = std::io::Cursor::new(b"1\n");
+        let mut out1 = Vec::new();
+        let err = prompt_first_run_agent_with(&path1, &mut input1, &mut out1, |_| false, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("no supported AI CLI found"));
+        assert!(!path1.exists());
+
+        // Fallback starter config for `mend agents --init` when no CLI is installed.
+        let path2 = dir.path().join("init-fallback.toml");
+        let mut input2 = std::io::Cursor::new(b"");
+        let mut out2 = Vec::new();
+        let outcome2 =
+            prompt_first_run_agent_with(&path2, &mut input2, &mut out2, |_| false, true).unwrap();
+        assert_eq!(outcome2, FirstRunOutcome::FallbackDefaults);
+        assert!(path2.exists());
+        let parsed: AgentFile = toml::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+        assert_eq!(parsed.default, "claude");
+
+        // AlreadyExists race preserves winning config and reports it instead of clobbering.
+        let path3 = dir.path().join("existing.toml");
+        std::fs::write(
+            &path3,
+            "default = \"gemini\"\n[agents.gemini]\ncmd = [\"gemini\", \"-i\", \"{prompt}\"]\n",
+        )
+        .unwrap();
+        let mut input3 = std::io::Cursor::new(b"1\n");
+        let mut out3 = Vec::new();
+        let outcome3 = prompt_first_run_agent_with(
+            &path3,
+            &mut input3,
+            &mut out3,
+            |bin| bin == "claude",
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome3, FirstRunOutcome::KeptExisting);
+        assert!(String::from_utf8(out3).unwrap().contains("already exists"));
+        let kept: AgentFile = toml::from_str(&std::fs::read_to_string(&path3).unwrap()).unwrap();
+        assert_eq!(kept.default, "gemini");
+    }
+
+    #[test]
+    fn resolve_agent_supports_explicit_extra_cli_before_agents_toml_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("agents.toml");
+
+        let mut prompted = false;
+        let (name, spec) = resolve_agent_for_launch_at(&missing, Some("copilot"), || {
+            prompted = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!prompted);
+        assert_eq!(name, "copilot");
+        assert_eq!(spec.cmd, vec!["copilot", "-i", "{prompt}"]);
+        assert!(spec.terminal);
+
+        let (amp_name, amp_spec) =
+            resolve_agent_for_launch_at(&missing, Some("amp"), || Ok(())).unwrap();
+        assert_eq!(amp_name, "amp");
+        assert_eq!(amp_spec.cmd, vec!["amp", "-x", "{prompt}"]);
+        assert!(!amp_spec.terminal);
+
+        // Once agents.toml exists on disk, explicit --agent respects only the user's file.
+        std::fs::write(
+            &missing,
+            "default = \"claude\"\n[agents.claude]\ncmd = [\"claude\", \"{prompt}\"]\n",
+        )
+        .unwrap();
+        let err = resolve_agent_for_launch_at(&missing, Some("copilot"), || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("unknown agent"));
+    }
+
+    #[test]
+    fn debug_first_run_records_selected_agent_and_preserves_state_on_setup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mend.db");
+        let conn = crate::db::open_at(&db_path).unwrap();
+        let crash_id = crate::db::insert_crash(
+            &conn,
+            &crate::db::Crash {
+                time: 1_700_000_000,
+                source: Source::Wrapper,
+                program: "demo".into(),
+                exe: Some("/usr/bin/demo".into()),
+                pid: Some(42),
+                exit_code: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let crash = crate::db::get_crash(&conn, crash_id).unwrap().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let bundle_dir = data_dir.join("bundles").join(crash_id.to_string());
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        let existing_diag = bundle_dir.join("diagnosis.json");
+        std::fs::write(&existing_diag, "{\"keep\":true}").unwrap();
+
+        // 1. If first-run setup fails/cancels, prior diagnosis.json stays untouched and no DB row is inserted.
+        let err = debug_with(
+            &conn,
+            &crash,
+            &data_dir,
+            &bundle_dir,
+            false,
+            false,
+            false,
+            true,
+            || bail!("agent selection cancelled"),
+            |_, _, _, _, _, _| unreachable!("agent must not launch when resolution fails"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(existing_diag.exists());
+        assert!(crate::db::get_diagnosis(&conn, crash_id).unwrap().is_none());
+
+        // 2. When first-run setup selects `codex`, both DB row and imported diagnosis record `codex`.
+        let valid_json = DIAGNOSIS_EXAMPLE.replace("\"inconclusive\"", "\"diagnosed\"");
+        let agents_path = dir.path().join("agents.toml");
+        debug_with(
+            &conn,
+            &crash,
+            &data_dir,
+            &bundle_dir,
+            false,
+            false,
+            false,
+            true,
+            || {
+                resolve_agent_for_launch_at(&agents_path, None, || {
+                    let mut input = std::io::Cursor::new(b"2\n");
+                    let mut out = Vec::new();
+                    prompt_first_run_agent_with(
+                        &agents_path,
+                        &mut input,
+                        &mut out,
+                        |bin| matches!(bin, "claude" | "codex"),
+                        false,
+                    )?;
+                    Ok(())
+                })
+            },
+            |agent_name, _spec, _prompt, cwd, _wait, _id| {
+                assert_eq!(agent_name, "codex");
+                assert!(!cwd.join("diagnosis.json").exists());
+                std::fs::write(cwd.join("diagnosis.json"), &valid_json)?;
+                Ok(agent_name.to_owned())
+            },
+        )
+        .unwrap();
+
+        let recorded = crate::db::get_diagnosis(&conn, crash_id).unwrap().unwrap();
+        assert_eq!(recorded.agent, "codex");
+        assert_eq!(recorded.outcome.as_deref(), Some("diagnosed"));
+        assert_eq!(recorded.status.as_deref(), Some("diagnosed"));
     }
 }

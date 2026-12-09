@@ -165,10 +165,17 @@ fn rollback_pre_restored(pre_restored: &[PreRestoredTarget], recovery_issues: &m
 }
 
 pub(crate) fn rebase_cmd(id: &str, agent: Option<&str>, manual: bool) -> Result<()> {
-    let mut stdin = io::stdin().lock();
-    rebase_cmd_with_reader(id, agent, manual, &mut stdin)
+    rebase_cmd_with_hooks_and_line_reader(
+        id,
+        agent,
+        manual,
+        &mut |buf| io::stdin().read_line(buf),
+        || {},
+        || {},
+    )
 }
 
+#[cfg(test)]
 fn rebase_cmd_with_reader(
     id: &str,
     agent: Option<&str>,
@@ -178,11 +185,34 @@ fn rebase_cmd_with_reader(
     rebase_cmd_with_hooks(id, agent, manual, reader, || {}, || {})
 }
 
+#[cfg(test)]
 fn rebase_cmd_with_hooks<B, F>(
     id: &str,
     agent: Option<&str>,
     manual: bool,
     reader: &mut impl io::BufRead,
+    before_apply: B,
+    before_finalize: F,
+) -> Result<()>
+where
+    B: FnOnce(),
+    F: FnOnce(),
+{
+    rebase_cmd_with_hooks_and_line_reader(
+        id,
+        agent,
+        manual,
+        &mut |buf| reader.read_line(buf),
+        before_apply,
+        before_finalize,
+    )
+}
+
+fn rebase_cmd_with_hooks_and_line_reader<B, F>(
+    id: &str,
+    agent: Option<&str>,
+    manual: bool,
+    read_line: &mut impl FnMut(&mut String) -> io::Result<usize>,
     before_apply: B,
     before_finalize: F,
 ) -> Result<()>
@@ -298,7 +328,7 @@ where
             work.display()
         );
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_line(&mut line)?;
     } else {
         crate::agent::launch(agent, &prompt, &work, true)?;
     }
@@ -338,7 +368,7 @@ where
         }
         println!("Retire (disable) {id}? [y/N]");
         let mut answer = String::new();
-        reader.read_line(&mut answer)?;
+        read_line(&mut answer)?;
         if answer.trim().eq_ignore_ascii_case("y") {
             retire_patch(id, &meta, &work.join("solve.md"))?;
             println!("Retired (disabled) {id}");
@@ -359,7 +389,7 @@ where
     }
     println!("Apply this rebase? [y/N]");
     let mut answer = String::new();
-    reader.read_line(&mut answer)?;
+    read_line(&mut answer)?;
     if !answer.trim().eq_ignore_ascii_case("y") {
         println!("Rebase cancelled");
         return Ok(());
