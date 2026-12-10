@@ -62,6 +62,16 @@ pub(crate) const BUILTIN_AGENTS: &[KnownAgent] = &[
 /// Additional well-known AI coding CLIs probed during first-run setup.
 pub(crate) const EXTRA_KNOWN_AGENTS: &[KnownAgent] = &[
     KnownAgent {
+        name: "antigravity",
+        cmd: &["antigravity", "-i", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
+        name: "agy",
+        cmd: &["agy", "-i", "{prompt}"],
+        terminal: true,
+    },
+    KnownAgent {
         name: "copilot",
         cmd: &["copilot", "-i", "{prompt}"],
         terminal: true,
@@ -315,7 +325,7 @@ fn prompt_first_run_agent_with(
     for (idx, (agent, _)) in detected.iter().enumerate() {
         writeln!(
             writer,
-            "  {}) {:<10} [{}]",
+            "  {}) {:<12} [{}]",
             idx + 1,
             agent.name,
             agent.cmd.join(" ")
