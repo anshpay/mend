@@ -16,9 +16,7 @@ optdepends=(
     'libnotify: desktop crash notifications'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Pre-release placeholder: once v$pkgver is tagged and published, replace 'SKIP'
-# with the real release tarball SHA-256 (for example via `updpkgsums`).
-sha256sums=('SKIP')
+sha256sums=('e2b066681d5524f887ee52b51049a00864dde0ed2ede76804aff48fb0769eab6')
 
 prepare() {
     # GitHub tag tarballs extract into <repo-name>-<pkgver>.
