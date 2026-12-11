@@ -104,8 +104,10 @@ and those children gave 37700 kB RSS and 16172 kB PSS. With the Round 2
 `sd_journal` listener, there are no journal child processes: the final release
 run measured 14568 kB RSS and 6919 kB PSS for the daemon. That is a 57%
 reduction in process-tree PSS from the three-follower baseline, though PSS
-remains above a 5 MB target. The service's `MemoryMax=24M` leaves headroom over
-this observed RSS; PSS and cgroup memory accounting are different measures.
+remains above a 5 MB target. The service's initial `MemoryMax=24M` (since raised
+to `MemoryHigh=64M` / `MemoryMax=256M` for symbolization and notification
+headroom) left headroom over this observed RSS; PSS and cgroup memory accounting
+are different measures.
 The `journalctl` fallback has three children and will use more memory when
 active.
 

@@ -83,7 +83,8 @@ cargo build --release --no-default-features
 ```
 
 Set `MEND_HOME=<dir>` to keep all state in a scratch directory while
-experimenting.
+experimenting. Run `./scripts/ci.sh` to execute the full CI matrix (fmt, clippy,
+tests, and MSRV `1.89.0`) inside a clean Ubuntu 24.04 container.
 
 ## Uninstalling cleanly
 

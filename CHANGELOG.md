@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
 ### Added
 - Multi-source Linux crash daemon (`mend daemon`) watching `systemd-coredump`,
   Chromium/Electron Crashpad minidumps, kernel OOM / `systemd-oomd`, GPU hangs,
@@ -25,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Read-only stdio MCP server (`mend mcp`), health diagnostics (`mend doctor`),
   garbage collection (`mend gc`), crash group management (`mend groups`), and
   shell completions (`mend completions`).
-- GitHub Actions CI and release workflows, MIT `LICENSE`, and `SECURITY.md`.
+- GitHub Actions CI and release workflows, hermetic Ubuntu 24.04 local CI script
+  (`scripts/ci.sh`), MIT `LICENSE`, and `SECURITY.md`.
 
 ### Fixed
 - Detached `notify-send` crash-notification actions into their own systemd user
@@ -41,3 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enclosing git repositories via `GIT_CEILING_DIRECTORIES`.
 - Fixed `dist/PKGBUILD` source directory extraction (`mend-$pkgver`) and
   installed `LICENSE` under `/usr/share/licenses/mend/LICENSE`.
+- Replaced the `/usr/bin/python3` test fixture in `tests/override_exec.rs` with
+  a POSIX `/bin/sh` fixture so the test suite passes in minimal Linux
+  environments without Python.

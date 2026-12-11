@@ -1,7 +1,5 @@
 # mend — plan
 
-> `mend` is a working name.
-
 A patch layer for your whole computer. When an app crashes (or just annoys you),
 an AI agent of your choice debugs it locally, and whatever it changes is kept as
 a patch that survives the app's next update.
