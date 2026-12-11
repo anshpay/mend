@@ -2,8 +2,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
-use serde_json::json;
-
 #[test]
 fn override_launch_preserves_environment_and_argument_boundaries() {
     let root = tempfile::tempdir().unwrap();
@@ -26,15 +24,16 @@ fn override_launch_preserves_environment_and_argument_boundaries() {
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .unwrap();
-    let fixture = root.path().join("fixture.py");
+    let fixture = root.path().join("fixture.sh");
     fs::write(
         &fixture,
-        "import json, os, sys\nprint(json.dumps({'env': [os.environ['MEND_TEST_' + str(i)] for i in range(6)], 'args': sys.argv[1:]}))\n",
+        "#!/bin/sh\nset -u\nprintf '%s\\0' \"$MEND_TEST_0\" \"$MEND_TEST_1\" \"$MEND_TEST_2\" \"$MEND_TEST_3\" \"$MEND_TEST_4\" \"$MEND_TEST_5\"\nfor arg in \"$@\"; do\n    printf '%s\\0' \"$arg\"\ndone\n",
     )
     .unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755)).unwrap();
     let desktop = apps.join("mend-override-quoting-fixture.desktop");
     let template = format!(
-        "[Desktop Entry]\nType=Application\nName=Fixture\nExec=/usr/bin/python3 {} \"Work Space\" \"\" 100%% %U\n",
+        "[Desktop Entry]\nType=Application\nName=Fixture\nExec={} \"Work Space\" \"\" 100%% %U\n",
         fixture.display()
     );
     fs::write(&desktop, &template).unwrap();
@@ -86,10 +85,18 @@ fn override_launch_preserves_environment_and_argument_boundaries() {
     let rewritten = fs::read_to_string(&desktop).unwrap();
     let check_launch = || {
         let output = run(&["launch", "mend-override-quoting-fixture"]);
-        let observed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fields: Vec<String> = output
+            .stdout
+            .strip_suffix(&[0])
+            .expect("NUL-terminated fixture output")
+            .split(|&b| b == 0)
+            .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+            .collect();
+        let (observed_env, observed_args) = fields.split_at(values.len());
         let mut expected_args = vec!["Work Space", "", "100%"];
         expected_args.extend(flags);
-        assert_eq!(observed, json!({"env": values, "args": expected_args}));
+        assert_eq!(observed_env, values);
+        assert_eq!(observed_args, expected_args);
     };
     check_launch();
     assert!(rewritten.contains("\"MEND_TEST_0=hello world\""));
