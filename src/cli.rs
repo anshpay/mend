@@ -155,6 +155,9 @@ pub enum Command {
         diff: Option<String>,
         #[arg(long, num_args = 1.., conflicts_with = "restore")]
         target: Vec<String>,
+        /// Require target device/inode identity (DEV:INO:PATH) before staging and writing
+        #[arg(long, value_name = "DEV:INO:PATH", conflicts_with = "restore")]
+        expect_identity: Vec<String>,
         #[arg(long)]
         archive: Option<String>,
         /// Restore TARGET from the root-owned content-addressed backup SHA
@@ -423,12 +426,14 @@ pub fn run(cli: Cli) -> Result<i32> {
         Command::PrivilegedApply {
             diff,
             target,
+            expect_identity,
             archive,
             restore,
             backup,
         } => crate::patch::privileged_apply(
             diff.as_deref(),
             &target,
+            &expect_identity,
             archive.as_deref(),
             restore.as_deref(),
             backup.as_deref(),

@@ -1913,8 +1913,27 @@ pub(super) fn run_privileged_apply_default(
     targets: &[String],
     archive: Option<&str>,
 ) -> Result<Vec<ApplyFileResult>> {
+    run_privileged_apply_with_identities(diff, targets, archive, &[])
+}
+
+pub(super) fn run_privileged_apply_with_identities(
+    diff: &Path,
+    targets: &[String],
+    archive: Option<&str>,
+    expected_identities: &[capture::ExpectedTargetIdentity],
+) -> Result<Vec<ApplyFileResult>> {
     if unsafe { libc::geteuid() } == 0 {
-        return privileged_apply_bytes(&fs::read(diff)?, targets, archive, true);
+        let map: std::collections::BTreeMap<PathBuf, (u64, u64)> = expected_identities
+            .iter()
+            .map(|id| (id.path.clone(), (id.dev, id.ino)))
+            .collect();
+        return privileged::privileged_apply_bytes_with_identities(
+            &fs::read(diff)?,
+            targets,
+            archive,
+            true,
+            &map,
+        );
     }
     let executable = std::env::current_exe().context("locate mend executable")?;
     let mut command = Command::new("pkexec");
@@ -1924,6 +1943,14 @@ pub(super) fn run_privileged_apply_default(
         .arg(diff);
     for target in targets {
         command.arg("--target").arg(target);
+    }
+    for id in expected_identities {
+        command.arg("--expect-identity").arg(format!(
+            "{}:{}:{}",
+            id.dev,
+            id.ino,
+            id.path.display()
+        ));
     }
     if let Some(archive) = archive {
         command.args(["--archive", archive]);

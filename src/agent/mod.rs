@@ -269,17 +269,25 @@ fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> io::Result<()> {
 }
 
 fn drain_nonblocking_pipe<R: io::Read>(pipe: &mut Option<R>, tail: &mut RollingTail) {
+    // Bound work per drain call so a continuously streaming background helper
+    // cannot starve the other pipe, exit detection, or the post-exit deadline.
+    const MAX_BYTES_PER_DRAIN: usize = 64 * 1024;
+
     let Some(reader) = pipe.as_mut() else {
         return;
     };
     let mut chunk = [0u8; 4096];
-    loop {
+    let mut drained = 0usize;
+    while drained < MAX_BYTES_PER_DRAIN {
         match reader.read(&mut chunk) {
             Ok(0) => {
                 *pipe = None;
                 break;
             }
-            Ok(n) => tail.push(&chunk[..n]),
+            Ok(n) => {
+                tail.push(&chunk[..n]);
+                drained += n;
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -1047,7 +1055,7 @@ pub fn debug(
     let dir = crate::paths::bundles_dir().join(id.to_string());
     let data_dir = crate::paths::data_dir();
     let effective_wait = wait || auto_fix;
-    debug_with_options(
+    let imported_diagnosis = debug_with_options(
         &conn,
         &crash,
         &data_dir,
@@ -1063,7 +1071,13 @@ pub fn debug(
         },
     )?;
     if auto_fix {
-        return run_auto_fix_followup(id, crash.package.as_deref(), agent, &dir);
+        return run_auto_fix_followup(
+            id,
+            crash.package.as_deref(),
+            agent,
+            &dir,
+            imported_diagnosis,
+        );
     }
     Ok(())
 }
@@ -1081,9 +1095,12 @@ However, after diagnosing the crash, populate the `fix` object in `diagnosis.jso
 You may run read-only inspection commands (such as checking process command lines, logs, or installed app files) to determine the exact target and fix plan.
 "#;
 
-/// Strip ANSI escape sequences and control characters from untrusted LLM text
-/// before printing it in an interactive confirmation prompt.
+/// Strip ANSI escape sequences and visibly escape control characters from
+/// untrusted LLM text while preserving exact spaces so confirmation prompts
+/// accurately show the target path and fix intent without terminal spoofing.
 fn sanitize_terminal_text(input: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1119,19 +1136,15 @@ fn sanitize_terminal_text(input: &str) -> String {
             }
             continue;
         }
-        if matches!(ch, '\n' | '\r' | '\t') {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
             }
-            continue;
+            c => out.push(c),
         }
-        if ch.is_control() {
-            continue;
-        }
-        if ch == ' ' && (out.is_empty() || out.ends_with(' ')) {
-            continue;
-        }
-        out.push(ch);
     }
     out.trim().to_owned()
 }
@@ -1223,6 +1236,7 @@ fn run_auto_fix_followup(
     crash_package: Option<&str>,
     agent: Option<&str>,
     dir: &Path,
+    imported_diagnosis: Option<Diagnosis>,
 ) -> Result<()> {
     // Acquire and drop stdin/stderr locks before invoking `capture_cmd_verified`
     // to avoid self-deadlocking if capture reads from stdin (e.g. first-run setup).
@@ -1232,10 +1246,17 @@ fn run_auto_fix_followup(
         let interactive = stdin.is_terminal() && stderr.is_terminal();
         let mut reader = stdin.lock();
         let mut writer = stderr.lock();
+        let diagnosis_res = match imported_diagnosis {
+            Some(diag) => Ok(diag),
+            None => Err(anyhow::anyhow!(
+                "diagnosis.json was missing or failed schema validation"
+            )),
+        };
         confirm_auto_fix_plan_with(
             id,
             crash_package,
             dir,
+            diagnosis_res,
             interactive,
             is_target_user_writable,
             |target| crate::pkg::owning_package(target).map(|(pkg, _)| pkg),
@@ -1274,6 +1295,7 @@ fn confirm_auto_fix_plan_with<R, W, U, O>(
     id: i64,
     crash_package: Option<&str>,
     dir: &Path,
+    diagnosis: Result<Diagnosis>,
     interactive: bool,
     is_user_writable: U,
     owner_package_of: O,
@@ -1286,7 +1308,7 @@ where
     U: FnOnce(&Path) -> bool,
     O: FnOnce(&Path) -> Option<String>,
 {
-    let diagnosis = match read_diagnosis(dir) {
+    let diagnosis = match diagnosis {
         Ok(diagnosis) => diagnosis,
         Err(err) => {
             writeln!(
@@ -1467,6 +1489,7 @@ where
         resolve_agent,
         launch_agent,
     )
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1482,7 +1505,7 @@ fn debug_with_options<R, L>(
     auto_fix: bool,
     resolve_agent: R,
     launch_agent: L,
-) -> Result<()>
+) -> Result<Option<Diagnosis>>
 where
     R: FnOnce() -> Result<(String, AgentConfig)>,
     L: FnOnce(&str, &AgentConfig, &str, &Path, bool, i64) -> Result<String>,
@@ -1519,7 +1542,7 @@ where
         std::fs::write(dir.join("INSTRUCTIONS.md"), instructions)?;
         if no_launch {
             println!("{}", dir.display());
-            return Ok(());
+            return Ok(None);
         }
         if !fix {
             // A result left by an earlier run must not be imported as this run's.
@@ -1554,9 +1577,9 @@ where
         return Err(error);
     }
     if wait && !fix {
-        import_diagnosis(conn, crash.id, &agent_name, dir)?;
+        return import_diagnosis(conn, crash.id, &agent_name, dir);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn source_addendum(source: Source) -> &'static str {
@@ -1743,19 +1766,30 @@ pub(crate) fn try_import_valid_diagnosis(
     Ok(true)
 }
 
-fn import_diagnosis(conn: &rusqlite::Connection, id: i64, agent: &str, dir: &Path) -> Result<()> {
+fn import_diagnosis(
+    conn: &rusqlite::Connection,
+    id: i64,
+    agent: &str,
+    dir: &Path,
+) -> Result<Option<Diagnosis>> {
     let path = dir.join("diagnosis.json");
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             crate::db::record_invalid_diagnosis(conn, id, agent, "diagnosis.json missing")?;
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     match parse_diagnosis(&content) {
-        Ok(diagnosis) => store_parsed_diagnosis(conn, id, agent, &diagnosis, &content),
-        Err(error) => crate::db::record_invalid_diagnosis(conn, id, agent, &format!("{error:#}")),
+        Ok(diagnosis) => {
+            store_parsed_diagnosis(conn, id, agent, &diagnosis, &content)?;
+            Ok(Some(diagnosis))
+        }
+        Err(error) => {
+            crate::db::record_invalid_diagnosis(conn, id, agent, &format!("{error:#}"))?;
+            Ok(None)
+        }
     }
 }
 
@@ -3059,9 +3093,12 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_terminal_text_strips_ansi_and_control_sequences() {
-        let raw = "Normal\x1b[31mRed\x1b[0m\rSpoofed\x1b]0;title\x07\nLine2\x00";
-        assert_eq!(sanitize_terminal_text(raw), "NormalRed Spoofed Line2");
+    fn sanitize_terminal_text_strips_ansi_preserves_spaces_and_escapes_controls() {
+        let raw = "Replace \"a  b\" with \"a b\"\x1b[31m\rSpoofed\x1b]0;title\x07\nLine2\x00";
+        assert_eq!(
+            sanitize_terminal_text(raw),
+            "Replace \"a  b\" with \"a b\"\\rSpoofed\\nLine2\\u{0000}"
+        );
     }
 
     #[test]
@@ -3092,27 +3129,29 @@ mod tests {
     #[test]
     fn headless_spinner_bounds_drain_when_grandchild_keeps_stdout_open() {
         let dir = tempfile::tempdir().unwrap();
-        let started = std::time::Instant::now();
-        let argv = vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            // Spawn a background helper inheriting stdout/stderr, then exit immediately.
-            "(sleep 10) & echo done; exit 0".into(),
-        ];
-        run_headless_with_spinner_opts(
-            "test-agent",
-            &argv,
-            dir.path(),
-            "Investigate crash.md",
-            false,
-            std::time::Duration::from_millis(120),
-        )
-        .unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            "headless spinner hung waiting for grandchild stdout to close: {:?}",
-            started.elapsed()
-        );
+        for script in [
+            // Silent helper holding stdout open.
+            "(sleep 10) & echo done; exit 0",
+            // Noisy helper streaming continuously to stdout after parent exits.
+            "(while true; do printf 'noise\\n'; done) & exit 0",
+        ] {
+            let started = std::time::Instant::now();
+            let argv = vec!["/bin/sh".into(), "-c".into(), script.into()];
+            run_headless_with_spinner_opts(
+                "test-agent",
+                &argv,
+                dir.path(),
+                "Investigate crash.md",
+                false,
+                std::time::Duration::from_millis(120),
+            )
+            .unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "headless spinner hung for script `{script}`: {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]
@@ -3160,6 +3199,7 @@ mod tests {
                 7,
                 Some("demo"),
                 dir.path(),
+                read_diagnosis(dir.path()),
                 true,
                 |_| true,
                 |_| Some("demo".into()),
@@ -3190,6 +3230,7 @@ mod tests {
                 7,
                 Some("demo"),
                 dir.path(),
+                read_diagnosis(dir.path()),
                 true,
                 |_| true,
                 |_| Some("demo".into()),
@@ -3220,6 +3261,7 @@ mod tests {
                 7,
                 Some("demo"),
                 dir.path(),
+                read_diagnosis(dir.path()),
                 true,
                 |_| false,
                 |_| None,
@@ -3245,13 +3287,14 @@ mod tests {
         )
         .unwrap();
 
-        // Non-interactive must refuse.
+        // Non-interactive must refuse and display exact double spaces without ANSI codes.
         out.clear();
         assert!(
             confirm_auto_fix_plan_with(
                 7,
                 Some("demo"),
                 dir.path(),
+                read_diagnosis(dir.path()),
                 false,
                 |_| true,
                 |_| None,
@@ -3265,6 +3308,7 @@ mod tests {
         assert!(rendered.contains("interactive confirmation"));
         assert!(rendered.contains("user-writable"));
         assert!(rendered.contains("differs from crashed package"));
+        assert!(rendered.contains("Replace \"a  b\" with \"a b\""));
         assert!(!rendered.contains('\x1b'));
 
         // Interactive "n" skips applying.
@@ -3274,6 +3318,7 @@ mod tests {
                 7,
                 Some("demo"),
                 dir.path(),
+                read_diagnosis(dir.path()),
                 true,
                 |_| true,
                 |_| Some("demo".into()),
@@ -3290,6 +3335,7 @@ mod tests {
             7,
             Some("demo"),
             dir.path(),
+            read_diagnosis(dir.path()),
             true,
             |_| false,
             |_| Some("demo".into()),

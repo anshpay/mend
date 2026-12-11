@@ -31,7 +31,8 @@ mend debug <id>
 > Tip: set `MEND_HOME=/tmp/mend-sandbox` to isolate CLI commands in a scratch
 > directory. Note that `mendd.service` runs under `systemd --user` with the
 > default state directory unless you also set `Environment=MEND_HOME=...` on
-> the unit (via `systemctl --user edit mendd.service`) or run
+> the unit (via `systemctl --user edit mendd.service` followed by
+> `systemctl --user restart mendd.service`) or run
 > `MEND_HOME=/tmp/mend-sandbox mend daemon` directly.
 
 ## Commands

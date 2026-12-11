@@ -286,6 +286,17 @@ fn send_with_notify_send(
     }
 }
 
+/// Escape `$` as `$$` for `systemd-run` command arguments so literal `$` / `${NAME}`
+/// tokens survive systemd's environment expansion on all systemd versions (including
+/// systemd < 254, which predates `--expand-environment=no`).
+fn escape_systemd_run_arg(arg: &str) -> String {
+    if arg.contains('$') {
+        arg.replace('$', "$$")
+    } else {
+        arg.to_owned()
+    }
+}
+
 fn detached_action_argv(argv: &[String], systemd_run: Option<&Path>) -> Vec<String> {
     let Some(systemd_run) = systemd_run else {
         return argv.to_vec();
@@ -315,9 +326,8 @@ fn detached_action_argv(argv: &[String], systemd_run: Option<&Path>) -> Vec<Stri
             wrapped.push(format!("--setenv={key}={value}"));
         }
     }
-    wrapped.push("--expand-environment=no".into());
     wrapped.push("--".into());
-    wrapped.extend_from_slice(argv);
+    wrapped.extend(argv.iter().map(|arg| escape_systemd_run_arg(arg)));
     wrapped
 }
 
@@ -1099,7 +1109,7 @@ mod tests {
     #[test]
     fn detached_action_argv_wraps_with_systemd_run_when_available() {
         let cmd = vec![
-            "/usr/bin/alacritty".into(),
+            "/opt/${TERM}/alacritty".into(),
             "-e".into(),
             "mend".into(),
             "debug".into(),
@@ -1117,9 +1127,16 @@ mod tests {
                 "--quiet",
             ]
         );
+        assert!(
+            !wrapped
+                .iter()
+                .any(|a| a.starts_with("--expand-environment"))
+        );
         let sep = wrapped.iter().position(|a| a == "--").unwrap();
-        assert_eq!(wrapped[sep - 1], "--expand-environment=no");
-        assert_eq!(&wrapped[sep + 1..], cmd.as_slice());
+        assert_eq!(
+            &wrapped[sep + 1..],
+            &["/opt/$${TERM}/alacritty", "-e", "mend", "debug", "42"]
+        );
     }
 
     #[test]

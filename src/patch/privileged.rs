@@ -1,7 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -779,7 +779,7 @@ fn open_regular_at(dir: &OwnedFd, name: &OsStr, display_path: &Path) -> Result<f
 
 /// Resolve `path` component-by-component from `/` without following symlinks in any
 /// component, then validate that the opened file descriptor refers to a regular file.
-fn open_regular_nofollow(path: &Path) -> Result<fs::File> {
+pub(super) fn open_regular_nofollow(path: &Path) -> Result<fs::File> {
     ensure!(
         path.is_absolute(),
         "file path must be absolute: {}",
@@ -1257,17 +1257,184 @@ where
     Ok(results)
 }
 
+fn create_temp_file_at(dir: &OwnedFd, prefix: &str) -> Result<(OsString, fs::File)> {
+    let pid = std::process::id();
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u64..128 {
+        let name = OsString::from(format!("{prefix}-{pid}-{base}-{attempt}"));
+        let c_name = CString::new(name.as_bytes()).context("temp filename contains NUL")?;
+        // SAFETY: `dir` is an open directory descriptor and `c_name` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly created descriptor owned by this process.
+            let file = unsafe { fs::File::from_raw_fd(fd) };
+            return Ok((name, file));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(err).context("create temp file in parent directory");
+    }
+    bail!("exhausted temporary filenames in target directory")
+}
+
+/// Atomically replace a user-writable target while bound to its parent directory
+/// descriptor and approved `(dev, ino)` identity.
+pub(super) fn write_verified_target_from_path(
+    dest: &Path,
+    src: &Path,
+    mode: u32,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<()> {
+    ensure!(
+        dest.is_absolute(),
+        "approved target must be absolute: {}",
+        dest.display()
+    );
+    let parent = dest.parent().context("approved target has no parent")?;
+    let target_name = dest
+        .file_name()
+        .context("approved target has no filename")?;
+    let parent_fd = open_dir_nofollow(parent)?;
+
+    // Verify existing target identity through the pinned parent directory descriptor.
+    {
+        let live = open_regular_at(&parent_fd, target_name, dest)?;
+        let live_meta = live.metadata()?;
+        ensure!(
+            live_meta.dev() == expected_dev && live_meta.ino() == expected_ino,
+            "approved target changed identity before write: {}",
+            dest.display()
+        );
+    }
+    ensure!(
+        can_write_file(dest) || unsafe { libc::geteuid() } == 0,
+        "target requires privileged patch apply: {}",
+        dest.display()
+    );
+
+    let (temp_name, mut temp_file) = create_temp_file_at(&parent_fd, ".mend-verified")?;
+    let write_res: Result<()> = (|| {
+        let mut reader = fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
+        io::copy(&mut reader, &mut temp_file)
+            .with_context(|| format!("copy {} to {}", src.display(), dest.display()))?;
+        temp_file.flush()?;
+        temp_file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+        temp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(temp_file);
+    if let Err(err) = write_res {
+        let _ = unlinkat_raw(&parent_fd, &temp_name);
+        return Err(err);
+    }
+
+    // Re-check approved identity immediately before replacing the entry via `parent_fd`.
+    let pre_check = (|| -> Result<()> {
+        let live = open_regular_at(&parent_fd, target_name, dest)?;
+        let live_meta = live.metadata()?;
+        ensure!(
+            live_meta.dev() == expected_dev && live_meta.ino() == expected_ino,
+            "approved target changed identity before replace: {}",
+            dest.display()
+        );
+        Ok(())
+    })();
+    if let Err(err) = pre_check {
+        let _ = unlinkat_raw(&parent_fd, &temp_name);
+        return Err(err);
+    }
+
+    match renameat2_raw(
+        &parent_fd,
+        &temp_name,
+        &parent_fd,
+        target_name,
+        libc::RENAME_EXCHANGE,
+    ) {
+        Ok(()) => {
+            // Confirm the inode swapped out into `temp_name` is the exact approved inode.
+            let swapped_matches = open_regular_at(&parent_fd, &temp_name, dest)
+                .and_then(|f| Ok(f.metadata()?))
+                .is_ok_and(|m| m.dev() == expected_dev && m.ino() == expected_ino);
+            if !swapped_matches {
+                let _ = renameat2_raw(
+                    &parent_fd,
+                    target_name,
+                    &parent_fd,
+                    &temp_name,
+                    libc::RENAME_EXCHANGE,
+                );
+                let _ = unlinkat_raw(&parent_fd, &temp_name);
+                bail!(
+                    "approved target changed identity during atomic exchange: {}",
+                    dest.display()
+                );
+            }
+            let _ = unlinkat_raw(&parent_fd, &temp_name);
+            Ok(())
+        }
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) =>
+        {
+            // Filesystem lacks RENAME_EXCHANGE; fall back to plain renameat on the pinned dir fd.
+            let res = renameat2_raw(&parent_fd, &temp_name, &parent_fd, target_name, 0)
+                .with_context(|| format!("replace {}", dest.display()));
+            if res.is_err() {
+                let _ = unlinkat_raw(&parent_fd, &temp_name);
+            }
+            res
+        }
+        Err(err) => {
+            let _ = unlinkat_raw(&parent_fd, &temp_name);
+            Err(err).with_context(|| format!("replace {}", dest.display()))
+        }
+    }
+}
+
 pub(super) fn privileged_apply_bytes(
     diff: &[u8],
     allowed: &[String],
     archive: Option<&str>,
     approve: bool,
 ) -> Result<Vec<ApplyFileResult>> {
+    privileged_apply_bytes_with_identities(diff, allowed, archive, approve, &BTreeMap::new())
+}
+
+pub(super) fn privileged_apply_bytes_with_identities(
+    diff: &[u8],
+    allowed: &[String],
+    archive: Option<&str>,
+    approve: bool,
+    expected_identities: &BTreeMap<PathBuf, (u64, u64)>,
+) -> Result<Vec<ApplyFileResult>> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
         "privileged apply requires root"
     );
     let targets = validate_diff_targets(diff, allowed)?;
+    for expected_path in expected_identities.keys() {
+        ensure!(
+            targets.iter().any(|t| t == expected_path),
+            "expected identity refers to a path not in diff targets: {}",
+            expected_path.display()
+        );
+    }
     if archive.is_some() {
         ensure!(archive == Some("asar"), "unsupported archive type");
     }
@@ -1280,6 +1447,13 @@ pub(super) fn privileged_apply_bytes(
         let _ = validate_privileged_target(target)?;
         let mut src_file = open_regular_nofollow(target)?;
         let src_meta = src_file.metadata()?;
+        if let Some(&(expected_dev, expected_ino)) = expected_identities.get(target) {
+            ensure!(
+                src_meta.dev() == expected_dev && src_meta.ino() == expected_ino,
+                "approved target changed identity before privileged apply: {}",
+                target.display()
+            );
+        }
         let mirror = stage.join(target.strip_prefix("/")?);
         let (original_sha, staged_source) = if archive == Some("asar") {
             let source_copy = stage.join(format!("source-{idx}.asar"));
@@ -1663,9 +1837,39 @@ fn restore_from_file_checked(
     Ok(())
 }
 
+fn parse_expect_identities(specs: &[String]) -> Result<BTreeMap<PathBuf, (u64, u64)>> {
+    let mut map = BTreeMap::new();
+    for spec in specs {
+        let (dev_s, rest) = spec
+            .split_once(':')
+            .with_context(|| format!("--expect-identity must be DEV:INO:PATH: {spec}"))?;
+        let (ino_s, path_s) = rest
+            .split_once(':')
+            .with_context(|| format!("--expect-identity must be DEV:INO:PATH: {spec}"))?;
+        let dev: u64 = dev_s
+            .parse()
+            .with_context(|| format!("invalid device in --expect-identity: {spec}"))?;
+        let ino: u64 = ino_s
+            .parse()
+            .with_context(|| format!("invalid inode in --expect-identity: {spec}"))?;
+        let path = PathBuf::from(path_s);
+        ensure!(
+            path.is_absolute(),
+            "--expect-identity path must be absolute: {spec}"
+        );
+        ensure!(
+            map.insert(path.clone(), (dev, ino)).is_none(),
+            "duplicate --expect-identity for {}",
+            path.display()
+        );
+    }
+    Ok(map)
+}
+
 pub(crate) fn privileged_apply(
     diff_path: Option<&str>,
     targets: &[String],
+    expect_identities: &[String],
     archive: Option<&str>,
     restore: Option<&str>,
     backup_path: Option<&str>,
@@ -1677,8 +1881,10 @@ pub(crate) fn privileged_apply(
         return Ok(());
     }
     ensure!(!targets.is_empty(), "at least one --target is required");
+    let expected = parse_expect_identities(expect_identities)?;
     let bytes = fs::read(diff_path.context("--diff is required")?)?;
-    let results = privileged_apply_bytes(&bytes, targets, archive, true)?;
+    let results =
+        privileged_apply_bytes_with_identities(&bytes, targets, archive, true, &expected)?;
     println!("{}", serde_json::to_string(&results)?);
     Ok(())
 }
@@ -2807,5 +3013,58 @@ index 0000000..e69de29\n";
         );
         assert_eq!(fs::metadata(&target2).unwrap().mode() & 0o7777, 0o600);
         assert_eq!(fs::read(&target2).unwrap(), b"patched-2\n");
+    }
+
+    #[test]
+    fn parse_expect_identities_validates_format_and_rejects_duplicates() {
+        let parsed = parse_expect_identities(&[
+            "42:1001:/usr/lib/app/main.js".into(),
+            "42:1002:/opt/dir:with:colon/app.js".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.get(Path::new("/usr/lib/app/main.js")),
+            Some(&(42, 1001))
+        );
+        assert_eq!(
+            parsed.get(Path::new("/opt/dir:with:colon/app.js")),
+            Some(&(42, 1002))
+        );
+        assert!(parse_expect_identities(&["bad".into()]).is_err());
+        assert!(parse_expect_identities(&["42:1001:relative/path".into()]).is_err());
+        assert!(
+            parse_expect_identities(&[
+                "42:1001:/usr/lib/app/main.js".into(),
+                "42:1002:/usr/lib/app/main.js".into(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn write_verified_target_from_path_enforces_identity_and_handles_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let target = root.join("app.js");
+        let staged = root.join("staged.js");
+        fs::write(&target, b"before\n").unwrap();
+        fs::write(&staged, b"after\n").unwrap();
+
+        let meta = fs::symlink_metadata(&target).unwrap();
+        write_verified_target_from_path(&target, &staged, 0o644, meta.dev(), meta.ino()).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"after\n");
+
+        // After the atomic replace, the target has a new inode; reusing the old
+        // approved identity (with the old inode still different) must be rejected.
+        let kept = root.join("kept-after.js");
+        fs::rename(&target, &kept).unwrap();
+        fs::write(&target, b"different-inode\n").unwrap();
+        let err = write_verified_target_from_path(&target, &staged, 0o644, meta.dev(), meta.ino())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed identity"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"different-inode\n");
     }
 }

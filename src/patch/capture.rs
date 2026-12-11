@@ -1,6 +1,6 @@
 use super::fs_util::creation_order;
 use super::*;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// File identity bound at user-approval time so `--auto-fix` cannot be
 /// redirected via a symlink or file replacement between confirmation and write.
@@ -36,20 +36,20 @@ fn verify_expected_target_identity(expected: &ExpectedTargetIdentity) -> Result<
     Ok(())
 }
 
+/// Copy a verified target into `dest` using `open_regular_nofollow` (which opens
+/// with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, never blocking on a FIFO), checks
+/// `(dev, ino)` on the open descriptor, validates text-ness from the same
+/// descriptor when `check_textish` is true, and enforces `MAX_FILE_SIZE` during
+/// streaming so a growing file cannot exceed the limit.
 fn copy_verified_target_snapshot(
     target: &Path,
     dest: &Path,
     expected: &ExpectedTargetIdentity,
-) -> Result<()> {
-    ensure!(
-        !privileged::path_has_symlink_component(target)?,
-        "approved target now traverses or points to a symlink: {}",
-        target.display()
-    );
-    let mut src = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(target)
+    check_textish: bool,
+) -> Result<u32> {
+    use std::io::Read as _;
+
+    let mut src = privileged::open_regular_nofollow(target)
         .with_context(|| format!("open approved target {}", target.display()))?;
     let meta = src.metadata()?;
     ensure!(
@@ -62,9 +62,88 @@ fn copy_verified_target_snapshot(
         "approved target changed identity during snapshot: {}",
         target.display()
     );
+    ensure!(
+        meta.len() <= MAX_FILE_SIZE,
+        "target exceeds 200 MiB: {}",
+        target.display()
+    );
     let mut out =
         fs::File::create(dest).with_context(|| format!("create snapshot {}", dest.display()))?;
-    io::copy(&mut src, &mut out).with_context(|| format!("snapshot {}", target.display()))?;
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    let mut sampled_bytes: usize = 0;
+    let copy_res: Result<()> = (|| {
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("read {}", target.display()));
+                }
+            };
+            if check_textish && sampled_bytes < 8192 {
+                let take = (8192 - sampled_bytes).min(n);
+                ensure!(
+                    !buf[..take].contains(&0),
+                    "target is not a supported text file: {}",
+                    target.display()
+                );
+                sampled_bytes += take;
+            }
+            total = total.saturating_add(n as u64);
+            ensure!(
+                total <= MAX_FILE_SIZE,
+                "target exceeds 200 MiB: {}",
+                target.display()
+            );
+            out.write_all(&buf[..n])
+                .with_context(|| format!("snapshot {}", target.display()))?;
+        }
+        out.flush()?;
+        Ok(())
+    })();
+    drop(out);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(dest);
+        return Err(err);
+    }
+    Ok(meta.permissions().mode())
+}
+
+fn copy_bounded_snapshot(target: &Path, dest: &Path) -> Result<()> {
+    use std::io::Read as _;
+
+    let mut src = fs::File::open(target).with_context(|| format!("open {}", target.display()))?;
+    let mut out =
+        fs::File::create(dest).with_context(|| format!("create snapshot {}", dest.display()))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let copy_res: Result<()> = (|| {
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err).with_context(|| format!("read {}", target.display())),
+            };
+            total = total.saturating_add(n as u64);
+            ensure!(
+                total <= MAX_FILE_SIZE,
+                "target exceeds 200 MiB: {}",
+                target.display()
+            );
+            out.write_all(&buf[..n])
+                .with_context(|| format!("snapshot {}", target.display()))?;
+        }
+        out.flush()?;
+        Ok(())
+    })();
+    drop(out);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(dest);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -245,8 +324,13 @@ pub(crate) fn capture_cmd_verified(
                 "refusing to write unexpected target: {}",
                 dest.display()
             );
-            verify_expected_target_identity(&expected_for_write)?;
-            apply::write_target_from_path(dest, src, mode)
+            privileged::write_verified_target_from_path(
+                dest,
+                src,
+                mode,
+                expected_for_write.dev,
+                expected_for_write.ino,
+            )
         },
     )
 }
@@ -300,53 +384,64 @@ where
     fs::create_dir_all(&source_dir)?;
     fs::create_dir_all(&edited_dir)?;
     let mut originals = Vec::new();
-    let mut archive_targets = std::collections::HashSet::new();
-    for target in &target_paths {
-        ensure!(
-            target.is_file(),
-            "target is not a regular file: {}",
-            target.display()
-        );
-        let metadata = fs::metadata(target)?;
-        ensure!(
-            metadata.len() <= MAX_FILE_SIZE,
-            "target exceeds 200 MiB: {}",
-            target.display()
-        );
-        ensure!(
-            is_textish(target),
-            "target is not a supported text file: {}",
-            target.display()
-        );
+    let mut archive_snapshots: std::collections::HashMap<PathBuf, PathBuf> =
+        std::collections::HashMap::new();
+    for (idx, target) in target_paths.iter().enumerate() {
+        let is_asar = target.extension().is_some_and(|e| e == "asar");
         let rel = target.strip_prefix("/").unwrap_or(target);
         let original = source_dir.join(rel);
         let edited = edited_dir.join(rel);
-        if target.extension().is_some_and(|e| e == "asar") {
-            if let Some(expected) = expected_identity {
-                verify_expected_target_identity(expected)?;
-            }
-            asar::extract(target, &original)
-                .with_context(|| format!("extract {}", target.display()))?;
-            fs::create_dir_all(&edited)?;
-            copy_tree(&original, &edited)?;
-            archive_targets.insert(target.clone());
-        } else {
-            fs::create_dir_all(original.parent().unwrap())?;
-            fs::create_dir_all(edited.parent().unwrap())?;
-            if let Some(expected) = expected_identity {
-                copy_verified_target_snapshot(target, &original, expected)?;
+        let mode = if let Some(expected) = expected_identity {
+            if is_asar {
+                let snapshot_asar = work.join(format!("original-{idx}.asar"));
+                let mode = copy_verified_target_snapshot(target, &snapshot_asar, expected, false)?;
+                asar::extract(&snapshot_asar, &original)
+                    .with_context(|| format!("extract {}", target.display()))?;
+                fs::create_dir_all(&edited)?;
+                copy_tree(&original, &edited)?;
+                archive_snapshots.insert(target.clone(), snapshot_asar);
+                mode
             } else {
-                fs::copy(target, &original)
-                    .with_context(|| format!("snapshot {}", target.display()))?;
+                fs::create_dir_all(original.parent().unwrap())?;
+                fs::create_dir_all(edited.parent().unwrap())?;
+                let mode = copy_verified_target_snapshot(target, &original, expected, true)?;
+                fs::copy(&original, &edited)?;
+                mode
             }
-            fs::copy(&original, &edited)?;
-        }
-        originals.push((
-            target.clone(),
-            original,
-            edited,
-            metadata.permissions().mode(),
-        ));
+        } else {
+            ensure!(
+                target.is_file(),
+                "target is not a regular file: {}",
+                target.display()
+            );
+            let metadata = fs::metadata(target)?;
+            ensure!(
+                metadata.len() <= MAX_FILE_SIZE,
+                "target exceeds 200 MiB: {}",
+                target.display()
+            );
+            ensure!(
+                is_textish(target),
+                "target is not a supported text file: {}",
+                target.display()
+            );
+            if is_asar {
+                let snapshot_asar = work.join(format!("original-{idx}.asar"));
+                copy_bounded_snapshot(target, &snapshot_asar)?;
+                asar::extract(&snapshot_asar, &original)
+                    .with_context(|| format!("extract {}", target.display()))?;
+                fs::create_dir_all(&edited)?;
+                copy_tree(&original, &edited)?;
+                archive_snapshots.insert(target.clone(), snapshot_asar);
+            } else {
+                fs::create_dir_all(original.parent().unwrap())?;
+                fs::create_dir_all(edited.parent().unwrap())?;
+                copy_bounded_snapshot(target, &original)?;
+                fs::copy(&original, &edited)?;
+            }
+            metadata.permissions().mode()
+        };
+        originals.push((target.clone(), original, edited, mode));
     }
     let solve_md = work.join("solve.md");
     if let Some(intent_text) = intent {
@@ -420,10 +515,10 @@ where
     let mut file_meta = Vec::new();
     let mut diff = String::new();
     for (target, original, edited, mode) in &originals {
-        if archive_targets.contains(target) {
-            let before = util::sha256_file(target)?;
+        if let Some(snapshot_asar) = archive_snapshots.get(target) {
+            let before = util::sha256_file(snapshot_asar)?;
             let staged_asar = work.join("patched.asar");
-            asar::pack(edited, &staged_asar, target)?;
+            asar::pack(edited, &staged_asar, snapshot_asar)?;
             let after = util::sha256_file(&staged_asar)?;
             let mut changes = Vec::new();
             tree_diff(original, edited, target, &mut changes)?;
@@ -497,12 +592,21 @@ where
         fs::copy(&solve_md, patch_dir.join("solve.md"))?;
         fs::write(patch_dir.join("diff"), diff)?;
         save_meta(&patch_dir, &meta)?;
+        let expected_for_priv: Vec<ExpectedTargetIdentity> =
+            expected_identity.into_iter().cloned().collect();
         let results = apply::apply_diff_with(
             &id,
             &meta,
             true,
             |target| is_package_owned(target) && !can_write_file(target),
-            apply::run_privileged_apply_default,
+            |diff_path, targets, archive| {
+                apply::run_privileged_apply_with_identities(
+                    diff_path,
+                    targets,
+                    archive,
+                    &expected_for_priv,
+                )
+            },
             || Ok(()),
             write_file,
         )?;
@@ -1896,19 +2000,24 @@ mod tests {
             ino: meta.ino(),
         };
 
+        // Keep the original inode alive under a different name so the filesystem
+        // allocator cannot reuse its inode number for replacement files.
+        let kept_original = real_root.join("kept-original.js");
+        fs::rename(&target, &kept_original).unwrap();
+
         // Case 1: Target replaced by a symlink before capture starts.
-        fs::remove_file(&target).unwrap();
         std::os::unix::fs::symlink(&decoy, &target).unwrap();
         let err = capture_cmd_verified(&approved, None, None, None, true, None, None, &[], None)
             .unwrap_err();
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "secret\n");
 
-        // Case 2: Target replaced by a new regular file (different inode).
+        // Case 2: Target replaced by a new regular file (guaranteed different inode).
         fs::remove_file(&target).unwrap();
         fs::write(&target, "replaced\n").unwrap();
         let err = capture_cmd_verified(&approved, None, None, None, true, None, None, &[], None)
             .unwrap_err();
         assert!(format!("{err:#}").contains("changed identity"), "{err:#}");
+        assert!(kept_original.exists());
     }
 }
