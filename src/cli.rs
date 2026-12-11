@@ -72,6 +72,9 @@ pub enum Command {
         /// Wait for the agent and validate/store diagnosis.json when it exits
         #[arg(long)]
         wait: bool,
+        /// After read-only diagnosis, automatically build and apply the proposed fix
+        #[arg(long, conflicts_with_all = ["no_launch", "fix"])]
+        auto_fix: bool,
     },
     /// Show and validate a saved diagnosis (also imports diagnosis.json)
     Diagnoses {
@@ -357,9 +360,17 @@ pub fn run(cli: Cli) -> Result<i32> {
             no_launch,
             fix,
             wait,
-        } => {
-            crate::agent::debug(id, agent.as_deref(), include_core, no_launch, fix, wait).map(|_| 0)
-        }
+            auto_fix,
+        } => crate::agent::debug(
+            id,
+            agent.as_deref(),
+            include_core,
+            no_launch,
+            fix,
+            wait,
+            auto_fix,
+        )
+        .map(|_| 0),
         Command::Diagnoses { id, json } => crate::agent::show_diagnosis_cmd(id, json).map(|_| 0),
         Command::Run { cmd } => crate::capture::run(&cmd, &crate::capture::Options::RUN),
         Command::Launch {

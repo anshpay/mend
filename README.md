@@ -5,8 +5,31 @@
 A patch layer for your whole computer. When an app crashes — or just annoys
 you — an AI agent of your choice debugs or tweaks it locally, and whatever it
 changes is kept as a patch that survives the app's next update. See
-[PLAN.md](PLAN.md) for the design and [dist/README.md](dist/README.md) for
-multi-distro installation and the security model.
+[PLAN.md](PLAN.md) for the design, [dist/README.md](dist/README.md) for
+multi-distro installation, and [SECURITY.md](SECURITY.md) for the security model.
+
+## Quickstart
+
+```sh
+# 1. Build and install (requires Rust 1.88+ / Edition 2024; see dist/README.md for distro hooks)
+cargo build --release
+sudo install -Dm755 target/release/mend /usr/bin/mend
+
+# 2. Verify your environment and pick your default AI agent
+mend doctor
+mend agents --init
+
+# 3. Enable the background crash watcher
+sudo install -Dm644 dist/mendd.service /usr/lib/systemd/user/mendd.service
+systemctl --user enable --now mendd.service
+
+# 4. Try a safe tweak or debug a recorded crash
+mend crashes
+mend debug <id>
+```
+
+> Tip: set `MEND_HOME=/tmp/mend-sandbox` to keep all state isolated while trying
+> `mend` out.
 
 ## Commands
 
@@ -14,7 +37,7 @@ multi-distro installation and the security model.
 mend daemon                                       # crash watcher (systemd user unit: dist/mendd.service)
 mend crashes [--program P] [--source S] [--grouped] [--json]
 mend groups list|mute|unmute|resolve              # manage deduplicated crash groups
-mend debug <id> [--agent NAME] [--fix] [--wait]   # build context bundle, launch agent
+mend debug <id> [--agent NAME] [--fix] [--auto-fix] [--wait]  # build context bundle, launch agent
 mend diagnoses <id> [--json]                      # show/validate saved diagnosis
 mend report <id> [-o FILE]                        # redacted Markdown upstream bug report
 mend run <cmd...>                                 # record Python/Node/etc. failures with stderr
@@ -42,6 +65,9 @@ mend completions bash|zsh|fish                    # generate shell completion sc
 
 ## Building
 
+Requires **Linux** and **Rust 1.88+** (Rust Edition 2024). Prebuilt release
+binaries are published on the GitHub Releases page for each tagged release.
+
 ```sh
 cargo build --release
 ```
@@ -54,6 +80,21 @@ cargo build --release --no-default-features
 
 Set `MEND_HOME=<dir>` to keep all state in a scratch directory while
 experimenting.
+
+## Uninstalling cleanly
+
+Before removing `mend`, roll back any active patches so modified system files
+are restored to their package originals:
+
+```sh
+mend patch list
+mend patch rollback <patch-id>   # repeat for each active patch
+systemctl --user disable --now mendd.service
+```
+
+Then remove the binary, service unit, package hook, and (if desired) root-owned
+backups under `/var/lib/mend` and user state under `~/.local/share/mend` and
+`~/.config/mend`.
 
 ## Multi-distro package support
 

@@ -366,7 +366,7 @@ where
         } else {
             println!("No changes were made (the issue may already be fixed upstream).");
         }
-        println!("Retire (disable) {id}? [y/N]");
+        println!("The update may have already fixed this. Disable your old patch {id}? [y/N]");
         let mut answer = String::new();
         read_line(&mut answer)?;
         if answer.trim().eq_ignore_ascii_case("y") {
@@ -387,7 +387,7 @@ where
             .join(", ");
         println!("Retired targets (no diff retained): {retired_paths}");
     }
-    println!("Apply this rebase? [y/N]");
+    println!("Apply this updated fix? [y/N]");
     let mut answer = String::new();
     read_line(&mut answer)?;
     if !answer.trim().eq_ignore_ascii_case("y") {

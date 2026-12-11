@@ -516,10 +516,9 @@ pub(crate) fn edit_patch(id: &str, agent: Option<&str>, manual: bool) -> Result<
                 fs::copy(target, &staged)?;
             }
         }
-        let reverse = Command::new("git")
+        let reverse = git_apply_command(&reconstruct_dir)
             .args(["apply", "-R", "--unidiff-zero", "-p1"])
             .arg(&existing_diff)
-            .current_dir(&reconstruct_dir)
             .output()
             .context("reverse-apply existing diff to reconstruct original")?;
         ensure!(
@@ -599,10 +598,9 @@ pub(crate) fn edit_patch(id: &str, agent: Option<&str>, manual: bool) -> Result<
             "cannot edit {id}: existing diff {} does not exist",
             existing_diff.display()
         );
-        let replay = Command::new("git")
+        let replay = git_apply_command(&edited_dir)
             .args(["apply", "--unidiff-zero", "-p1"])
             .arg(&existing_diff)
-            .current_dir(&edited_dir)
             .output()
             .context("replay existing diff onto originals")?;
         ensure!(
@@ -2062,10 +2060,9 @@ where
     }
 
     let diff = store::patch_dir(id).join("diff");
-    let status = Command::new("git")
+    let status = git_apply_command(&mirror_root)
         .args(["apply", "--unidiff-zero", "-p1"])
         .arg(&diff)
-        .current_dir(&mirror_root)
         .status()
         .context("apply patch diff")?;
     ensure!(status.success(), "patch does not apply cleanly");

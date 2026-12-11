@@ -2,8 +2,14 @@
 name = "mend"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "A patch layer for your whole computer"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/anshpay/mend-v2"
+homepage = "https://github.com/anshpay/mend-v2"
+keywords = ["linux", "patch", "crash", "debugger", "ai"]
+categories = ["command-line-utilities", "development-tools::debugging"]
 
 [[bin]]
 name = "mend"

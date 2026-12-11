@@ -175,43 +175,43 @@ with that directory as cwd:
 
 Confirm each detection source on this machine and record the real payloads:
 
-- [ ] native segfault (`sleep 100 & kill -SEGV $!`) → journald coredump entry
-- [ ] Electron renderer crash → Crashpad dump appears
-- [ ] Python traceback via a wrapper
-- [ ] OOM kill → kernel journal message
-- [ ] check that Omarchy's own watcher and ours can coexist without duplicate
+- [x] native segfault (`sleep 100 & kill -SEGV $!`) → journald coredump entry
+- [x] Electron renderer crash → Crashpad dump appears
+- [x] Python traceback via a wrapper
+- [x] OOM kill → kernel journal message
+- [x] check that Omarchy's own watcher and ours can coexist without duplicate
       notifications
 
 ### M1 — Daemon and history
 
-- [ ] Rust workspace, single binary, `mendd` systemd user unit
-- [ ] journald coredump subscription
-- [ ] Crashpad inotify watcher
-- [ ] dedupe, UID filter, ignore pattern
-- [ ] SQLite schema and `mend crashes`
-- [ ] desktop notification with an action
-- [ ] measure the resource budget
+- [x] Rust workspace, single binary, `mendd` systemd user unit
+- [x] journald coredump subscription
+- [x] Crashpad inotify watcher
+- [x] dedupe, UID filter, ignore pattern
+- [x] SQLite schema and `mend crashes`
+- [x] desktop notification with an action
+- [x] measure the resource budget
 
 ### M2 — Agent handoff
 
-- [ ] `agents.toml` and `mend agents`
-- [ ] context bundle (`crash.md`, `INSTRUCTIONS.md`), debuginfod symbolization
-- [ ] `mend debug` launches the agent in a terminal
-- [ ] consent + redaction before core-dump-derived data enters a bundle
+- [x] `agents.toml` and `mend agents`
+- [x] context bundle (`crash.md`, `INSTRUCTIONS.md`), debuginfod symbolization
+- [x] `mend debug` launches the agent in a terminal
+- [x] consent + redaction before core-dump-derived data enters a bundle
 
 ### M3 — Patch capture
 
-- [ ] `mend patch new`: snapshot + hash targets, agent edits, diff captured
-- [ ] agent writes `solve.md`; patch committed to the patches repo
-- [ ] `list` / `show` / `disable` / `enable` / `rollback`
-- [ ] override-kind patches (env/flags/`.desktop` overrides)
+- [x] `mend patch new`: snapshot + hash targets, agent edits, diff captured
+- [x] agent writes `solve.md`; patch committed to the patches repo
+- [x] `list` / `show` / `disable` / `enable` / `rollback`
+- [x] override-kind patches (env/flags/`.desktop` overrides)
 
 ### M4 — Persistence
 
-- [ ] pacman hook and `mend reapply`
-- [ ] `needs-rebase` state and notification
-- [ ] `mend rebase`: agent re-derives from `solve.md`, user approves the diff
-- [ ] `patch_events` history
+- [x] pacman hook and `mend reapply`
+- [x] `needs-rebase` state and notification
+- [x] `mend rebase`: agent re-derives from `solve.md`, user approves the diff
+- [x] `patch_events` history
 
 ### M5 — Dogfood
 

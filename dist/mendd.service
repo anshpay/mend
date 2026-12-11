@@ -12,7 +12,10 @@ ExecStart=/usr/bin/mend daemon
 Restart=always
 RestartSec=5
 Nice=10
-MemoryMax=24M
+# Keep idle RSS low while allowing Crashpad minidump symbolization spikes;
+# notification click actions detach into their own systemd user scope.
+MemoryHigh=64M
+MemoryMax=256M
 
 [Install]
 WantedBy=default.target

@@ -262,7 +262,7 @@ fn send_with_notify_send(
     match command.output() {
         Ok(output) if output.status.success() => {
             if String::from_utf8_lossy(&output.stdout).trim() == "default" {
-                let _ = Command::new(&argv[0]).args(&argv[1..]).spawn();
+                spawn_detached_action(argv);
             }
             SendOutcome::Delivered
         }
@@ -283,6 +283,57 @@ fn send_with_notify_send(
             }
         }
         Err(_) => SendOutcome::NotStarted,
+    }
+}
+
+fn detached_action_argv(argv: &[String], systemd_run: Option<&Path>) -> Vec<String> {
+    let Some(systemd_run) = systemd_run else {
+        return argv.to_vec();
+    };
+    let mut wrapped = vec![
+        systemd_run.to_string_lossy().into_owned(),
+        "--user".into(),
+        "--scope".into(),
+        "--collect".into(),
+        "--quiet".into(),
+        "--".into(),
+    ];
+    wrapped.extend_from_slice(argv);
+    wrapped
+}
+
+fn spawn_detached_action(argv: &[String]) {
+    if argv.is_empty() {
+        return;
+    }
+    let systemd_run =
+        crate::util::which("systemd-run").filter(|_| crate::agent::has_systemd_user_session());
+    spawn_detached_action_with(argv, systemd_run.as_deref());
+}
+
+fn spawn_detached_action_with(argv: &[String], systemd_run: Option<&Path>) {
+    if argv.is_empty() {
+        return;
+    }
+    let launch = detached_action_argv(argv, systemd_run);
+    let spawned = Command::new(&launch[0])
+        .args(&launch[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .or_else(|_| {
+            Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        });
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
@@ -338,8 +389,38 @@ fn gvariant_string(value: &str) -> String {
 
 /// Build a terminal-launch command without interpreting any argument in a shell.
 pub fn terminal_argv(cmd: &[String]) -> Vec<String> {
+    terminal_argv_with_override(cmd, None, false)
+}
+
+/// Build a terminal-launch command for running an agent, honoring `MEND_TERMINAL`
+/// when set and ensuring single-instance terminals block when `wait` is true.
+pub fn terminal_argv_for_launch(cmd: &[String], wait: bool) -> Vec<String> {
+    let explicit = std::env::var_os("MEND_TERMINAL").filter(|v| !v.is_empty());
+    terminal_argv_with_override(cmd, explicit.as_deref(), wait)
+}
+
+fn terminal_argv_with_override(
+    cmd: &[String],
+    explicit_terminal: Option<&std::ffi::OsStr>,
+    wait: bool,
+) -> Vec<String> {
+    if let Some(terminal) = explicit_terminal {
+        let raw_path = Path::new(terminal);
+        let resolved = if terminal.to_string_lossy().contains('/') {
+            Some(raw_path.to_path_buf())
+        } else {
+            terminal.to_str().and_then(crate::util::which)
+        };
+        if let Some(path) = resolved {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            return build_terminal_argv_for_launch(name, &path, cmd, wait);
+        }
+    }
     if let Some(terminal) = crate::util::which("xdg-terminal-exec") {
-        return build_terminal_argv("xdg-terminal-exec", &terminal, cmd);
+        return build_terminal_argv_for_launch("xdg-terminal-exec", &terminal, cmd, wait);
     }
     if let Some(terminal) = std::env::var_os("TERMINAL").filter(|v| !v.is_empty()) {
         let path = Path::new(&terminal);
@@ -347,22 +428,49 @@ pub fn terminal_argv(cmd: &[String]) -> Vec<String> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        return build_terminal_argv(name, path, cmd);
+        return build_terminal_argv_for_launch(name, path, cmd, wait);
     }
     for name in TERMINALS {
         if let Some(path) = crate::util::which(name) {
-            return build_terminal_argv(name, &path, cmd);
+            return build_terminal_argv_for_launch(name, &path, cmd, wait);
         }
     }
     cmd.to_vec()
 }
 
+#[cfg(test)]
 fn build_terminal_argv(name: &str, path: &Path, cmd: &[String]) -> Vec<String> {
+    build_terminal_argv_for_launch(name, path, cmd, false)
+}
+
+fn build_terminal_argv_for_launch(
+    name: &str,
+    path: &Path,
+    cmd: &[String],
+    wait: bool,
+) -> Vec<String> {
     let mut argv = vec![path.to_string_lossy().into_owned()];
     match name {
         "xdg-terminal-exec" => {}
-        "wezterm" => argv.extend(["start".into(), "--".into()]),
-        "gnome-terminal" => argv.push("--".into()),
+        "ghostty" => {
+            if wait {
+                argv.push("--gtk-single-instance=false".into());
+            }
+            argv.push("-e".into());
+        }
+        "wezterm" => {
+            argv.push("start".into());
+            if wait {
+                argv.push("--always-new-process".into());
+            }
+            argv.push("--".into());
+        }
+        "gnome-terminal" => {
+            if wait {
+                argv.push("--wait".into());
+            }
+            argv.push("--".into());
+        }
         "xfce4-terminal" => argv.push("-x".into()),
         _ => argv.push("-e".into()),
     }
@@ -435,6 +543,46 @@ mod tests {
         assert_eq!(
             build_terminal_argv("gnome-terminal", Path::new("/usr/bin/gnome-terminal"), &cmd),
             vec!["/usr/bin/gnome-terminal", "--", "mend", "debug", "42"]
+        );
+
+        assert_eq!(
+            build_terminal_argv_for_launch("ghostty", Path::new("/usr/bin/ghostty"), &cmd, true),
+            vec![
+                "/usr/bin/ghostty",
+                "--gtk-single-instance=false",
+                "-e",
+                "mend",
+                "debug",
+                "42"
+            ]
+        );
+        assert_eq!(
+            build_terminal_argv_for_launch(
+                "gnome-terminal",
+                Path::new("/usr/bin/gnome-terminal"),
+                &cmd,
+                true
+            ),
+            vec![
+                "/usr/bin/gnome-terminal",
+                "--wait",
+                "--",
+                "mend",
+                "debug",
+                "42"
+            ]
+        );
+        assert_eq!(
+            build_terminal_argv_for_launch("wezterm", Path::new("/usr/bin/wezterm"), &cmd, true),
+            vec![
+                "/usr/bin/wezterm",
+                "start",
+                "--always-new-process",
+                "--",
+                "mend",
+                "debug",
+                "42"
+            ]
         );
     }
 
@@ -894,5 +1042,53 @@ mod tests {
         for falsy in ["", "   ", "0", "false", "FALSE", "no", "off", " Off "] {
             assert!(!is_truthy_env_value(falsy), "{falsy:?} should be falsy");
         }
+    }
+
+    #[test]
+    fn detached_action_argv_wraps_with_systemd_run_when_available() {
+        let cmd = vec![
+            "/usr/bin/alacritty".into(),
+            "-e".into(),
+            "mend".into(),
+            "debug".into(),
+            "42".into(),
+        ];
+        assert_eq!(detached_action_argv(&cmd, None), cmd);
+        assert_eq!(
+            detached_action_argv(&cmd, Some(Path::new("/usr/bin/systemd-run"))),
+            vec![
+                "/usr/bin/systemd-run",
+                "--user",
+                "--scope",
+                "--collect",
+                "--quiet",
+                "--",
+                "/usr/bin/alacritty",
+                "-e",
+                "mend",
+                "debug",
+                "42",
+            ]
+        );
+    }
+
+    #[test]
+    fn spawn_detached_action_falls_back_when_systemd_run_binary_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let cmd = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf ok > \"$1\"".into(),
+            "sh".into(),
+            marker.to_string_lossy().into_owned(),
+        ];
+        let bogus_systemd_run = dir.path().join("nonexistent-systemd-run");
+        spawn_detached_action_with(&cmd, Some(&bogus_systemd_run));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ok");
     }
 }

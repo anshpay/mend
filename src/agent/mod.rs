@@ -3,11 +3,11 @@
 pub(crate) mod redact;
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use crate::db::Source;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_CONFIG: &str = r#"default = "claude"
@@ -144,6 +144,175 @@ fn read_agents() -> Result<AgentFile> {
 
 fn is_interactive_tty() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+fn force_new_terminal() -> bool {
+    std::env::var("MEND_NEW_TERMINAL").ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty()
+            && !matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+    })
+}
+
+fn should_launch_inline(spec_terminal: bool, interactive: bool, force_new_window: bool) -> bool {
+    !spec_terminal || (interactive && !force_new_window)
+}
+
+fn spinner_messages_for_prompt(prompt: &str) -> &'static [&'static str] {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("rebase") {
+        &[
+            "Reading solve.md from your previous fix...",
+            "Comparing against the updated app...",
+            "Finding where the code moved after the update...",
+            "Rebuilding your fix for the new version...",
+            "Double-checking the updated patch...",
+        ]
+    } else if lower.contains("crash.md") && !lower.contains("fix instructions") {
+        &[
+            "Reading the crash details...",
+            "Checking what happened right before the crash...",
+            "Inspecting logs and recent app changes...",
+            "Tracing the root cause...",
+            "Writing up what went wrong...",
+        ]
+    } else {
+        &[
+            "Inspecting the app files...",
+            "Understanding what needs to change...",
+            "Writing the fix...",
+            "Writing solve.md so the fix survives updates...",
+            "Double-checking everything works...",
+        ]
+    }
+}
+
+fn render_progress_bar(tick: usize) -> String {
+    const WIDTH: usize = 12;
+    const PULSE: usize = 3;
+    let span = WIDTH - PULSE;
+    let cycle = span * 2;
+    let pos = tick % cycle;
+    let start = if pos <= span { pos } else { cycle - pos };
+    let mut bar = String::with_capacity(WIDTH * 3);
+    for idx in 0..WIDTH {
+        if idx >= start && idx < start + PULSE {
+            bar.push('█');
+        } else {
+            bar.push('░');
+        }
+    }
+    bar
+}
+
+fn read_capped_stream(mut reader: impl io::Read, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = (max_bytes - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn run_headless_with_spinner(name: &str, argv: &[String], cwd: &Path, prompt: &str) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("launch agent {name}"))?;
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| std::thread::spawn(move || read_capped_stream(out, MAX_CAPTURE_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| std::thread::spawn(move || read_capped_stream(err, MAX_CAPTURE_BYTES)));
+
+    let messages = spinner_messages_for_prompt(prompt);
+    let started = Instant::now();
+    let mut tick: usize = 0;
+    let mut stderr = io::stderr();
+
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let elapsed = started.elapsed();
+                let secs = elapsed.as_secs();
+                let frame = FRAMES[tick % FRAMES.len()];
+                let bar = render_progress_bar(tick / 2);
+                let msg_idx = ((elapsed.as_millis() / 3500) as usize).min(messages.len() - 1);
+                let msg = messages[msg_idx];
+                let _ = write!(
+                    stderr,
+                    "\r\x1b[2K\x1b[1;36m{frame}\x1b[0m \x1b[36m[{bar}]\x1b[0m \x1b[1m{msg}\x1b[0m \x1b[2m({secs}s · {name})\x1b[0m"
+                );
+                let _ = stderr.flush();
+                tick = tick.wrapping_add(1);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+
+    let secs = started.elapsed().as_secs();
+    let captured_out = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let captured_err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let _ = write!(stderr, "\r\x1b[2K");
+    if status.success() {
+        let _ = writeln!(
+            stderr,
+            "\x1b[1;32m✓\x1b[0m Done with {name} \x1b[2m({secs}s)\x1b[0m"
+        );
+        let trimmed = captured_out.trim();
+        if !trimmed.is_empty() {
+            let lines: Vec<&str> = trimmed.lines().collect();
+            let start = lines.len().saturating_sub(12);
+            for line in &lines[start..] {
+                println!("{line}");
+            }
+        }
+    } else {
+        let _ = writeln!(
+            stderr,
+            "\x1b[1;31m✗\x1b[0m {name} failed \x1b[2m({secs}s)\x1b[0m"
+        );
+        let detail = if !captured_err.trim().is_empty() {
+            captured_err.trim()
+        } else {
+            captured_out.trim()
+        };
+        if !detail.is_empty() {
+            eprintln!("{detail}");
+        }
+    }
+    let _ = stderr.flush();
+    check_exit(status, &format!("agent {name}"))
 }
 
 fn agents_toml_missing(path: &Path) -> Result<bool> {
@@ -320,7 +489,7 @@ fn prompt_first_run_agent_with(
 
     writeln!(
         writer,
-        "First-time setup: detected installed AI CLI agents:"
+        "First-time setup: found these AI assistants on your machine:"
     )?;
     for (idx, (agent, _)) in detected.iter().enumerate() {
         writeln!(
@@ -338,7 +507,10 @@ fn prompt_first_run_agent_with(
         format!("[1-{}]", detected.len())
     };
     let chosen = loop {
-        write!(writer, "Choose default agent {range_hint} (default 1): ")?;
+        write!(
+            writer,
+            "Which AI should mend use? {range_hint} (default 1): "
+        )?;
         writer.flush()?;
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
@@ -505,7 +677,7 @@ fn substitute_template(template: &str, prompt: &str, dir: &str) -> String {
     out
 }
 
-fn has_systemd_user_session() -> bool {
+pub(crate) fn has_systemd_user_session() -> bool {
     has_systemd_user_session_with(
         std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
         std::env::var_os("DBUS_SESSION_BUS_ADDRESS"),
@@ -663,24 +835,36 @@ fn launch_resolved(
     };
 
     let interactive = is_interactive_tty();
-    if interactive || !spec.terminal {
-        let mut child = Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(cwd)
-            .spawn()
-            .with_context(|| format!("launch agent {name}"))?;
-        // Inline agents share our terminal, so always wait for them.
-        if wait || interactive {
-            let status = child.wait()?;
-            check_exit(status, &format!("agent {name}"))?;
+    if should_launch_inline(spec.terminal, interactive, force_new_terminal()) {
+        if !spec.terminal && interactive && io::stderr().is_terminal() && !cfg!(test) {
+            run_headless_with_spinner(name, argv, cwd, prompt)?;
+        } else {
+            let mut child = Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(cwd)
+                .spawn()
+                .with_context(|| format!("launch agent {name}"))?;
+            // Inline agents share our terminal, so always wait for them.
+            if wait || interactive {
+                let status = child.wait()?;
+                check_exit(status, &format!("agent {name}"))?;
+            }
         }
     } else {
-        let term_argv = crate::daemon::notify::terminal_argv(argv);
+        let term_argv = crate::daemon::notify::terminal_argv_for_launch(argv, wait);
         if &term_argv == argv {
             bail!("no supported terminal found (set TERMINAL)");
         }
         let mut command = Command::new(&term_argv[0]);
-        command.args(&term_argv[1..]).current_dir(cwd);
+        command
+            .args(&term_argv[1..])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if wait && interactive {
+            eprintln!("Opened {name} in a new terminal window; close it when done...");
+        }
         let mut child = command
             .spawn()
             .with_context(|| format!("launch terminal for agent {name}"))?;
@@ -708,6 +892,7 @@ pub fn debug(
     no_launch: bool,
     fix: bool,
     wait: bool,
+    auto_fix: bool,
 ) -> Result<()> {
     let conn = crate::db::open()?;
     let crash =
@@ -716,7 +901,8 @@ pub fn debug(
     let allow_core = crash.source == Source::Coredump && (include_core || ask_core_consent()?);
     let dir = crate::paths::bundles_dir().join(id.to_string());
     let data_dir = crate::paths::data_dir();
-    debug_with(
+    let effective_wait = wait || auto_fix;
+    debug_with_options(
         &conn,
         &crash,
         &data_dir,
@@ -724,14 +910,242 @@ pub fn debug(
         allow_core,
         no_launch,
         fix,
-        wait,
+        effective_wait,
+        auto_fix,
         || resolve_agent_for_launch(agent),
         |agent_name, spec, prompt, cwd, wait, crash_id| {
             launch_scoped_resolved(agent_name, spec, prompt, cwd, wait, crash_id)
         },
+    )?;
+    if auto_fix {
+        return run_auto_fix_followup(id, agent, &dir);
+    }
+    Ok(())
+}
+
+const AUTO_FIX_ADDENDUM: &str = r#"
+
+## Auto-fix planning (read-only phase)
+
+This phase is STILL strictly read-only: do NOT modify any files outside this bundle directory.
+However, after diagnosing the crash, populate the `fix` object in `diagnosis.json` whenever a safe patch or workaround exists:
+- `fix.ladder_level`: `"file_patch"` if an installed file or Electron `.asar` archive can be patched safely, `"override"` if a launch flag/env override suffices, or `"none"` if no safe fix is known.
+- `fix.target`: the exact absolute file path to patch for `"file_patch"` (or the desktop ID / executable target for `"override"`).
+- `fix.intent`: a concrete, specific instruction describing the exact change needed to prevent the crash (or the exact flag/env override to apply).
+
+You may run read-only inspection commands (such as checking process command lines, logs, or installed app files) to determine the exact target and fix plan.
+"#;
+
+#[derive(Debug, PartialEq, Eq)]
+struct AutoFixPlan {
+    summary: String,
+    ladder_level: String,
+    target: String,
+    intent: String,
+}
+
+fn extract_auto_fix_plan(dir: &Path) -> Result<AutoFixPlan> {
+    let path = dir.join("diagnosis.json");
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    let summary = val
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let fix = val.get("fix");
+    let ladder_level = fix
+        .and_then(|f| f.get("ladder_level"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    let target = fix
+        .and_then(|f| f.get("target"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let intent = fix
+        .and_then(|f| f.get("intent"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Ok(AutoFixPlan {
+        summary,
+        ladder_level,
+        target,
+        intent,
+    })
+}
+
+fn validate_auto_fix_target(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "proposed fix target is empty");
+    let path = Path::new(trimmed);
+    ensure!(
+        path.is_absolute(),
+        "proposed fix target must be an absolute path: {trimmed}"
+    );
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("proposed fix target does not exist: {trimmed}"))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "proposed fix target must be a regular file (not a directory, symlink, or special file): {trimmed}"
+    );
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("resolve proposed fix target: {trimmed}"))?;
+    ensure!(
+        canonical.is_file(),
+        "resolved fix target is not a regular file: {}",
+        canonical.display()
+    );
+    Ok(canonical)
+}
+
+fn run_auto_fix_followup(id: i64, agent: Option<&str>, dir: &Path) -> Result<()> {
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut reader = stdin.lock();
+    let mut writer = io::stderr().lock();
+    run_auto_fix_followup_with(
+        id,
+        dir,
+        interactive,
+        &mut reader,
+        &mut writer,
+        |target, intent| {
+            crate::patch::capture_cmd(
+                &[target.to_string_lossy().into_owned()],
+                None,
+                agent,
+                Some(id),
+                false,
+                None,
+                None,
+                &[],
+                Some(intent),
+            )
+        },
     )
 }
 
+fn run_auto_fix_followup_with<R, W, A>(
+    id: i64,
+    dir: &Path,
+    interactive: bool,
+    reader: &mut R,
+    writer: &mut W,
+    apply_patch: A,
+) -> Result<()>
+where
+    R: BufRead,
+    W: Write,
+    A: FnOnce(&Path, &str) -> Result<()>,
+{
+    let plan = match extract_auto_fix_plan(dir) {
+        Ok(plan) => plan,
+        Err(err) => {
+            writeln!(
+                writer,
+                "\nRead-only diagnosis finished, but could not read a fix plan ({err:#})."
+            )?;
+            writeln!(writer, "Bundle saved at: {}", dir.display())?;
+            return Ok(());
+        }
+    };
+    if !plan.summary.is_empty() {
+        writeln!(writer, "\nDiagnosis: {}", plan.summary)?;
+    }
+    if plan.ladder_level == "override" {
+        writeln!(
+            writer,
+            "The diagnosis recommends a launch override rather than a file patch."
+        )?;
+        if !plan.target.is_empty() {
+            writeln!(writer, "Target:    {}", plan.target)?;
+        }
+        if !plan.intent.is_empty() {
+            writeln!(writer, "Plan:      {}", plan.intent)?;
+        }
+        writeln!(
+            writer,
+            "Apply it explicitly with `mend patch override <target> --name <name> [--env K=V] [--flag X]`."
+        )?;
+        writeln!(
+            writer,
+            "Details saved in: {}",
+            dir.join("diagnosis.json").display()
+        )?;
+        return Ok(());
+    }
+    if plan.ladder_level != "file_patch" || plan.intent.is_empty() {
+        writeln!(
+            writer,
+            "No automatic file patch was proposed by the diagnosis."
+        )?;
+        writeln!(
+            writer,
+            "Details saved in: {}",
+            dir.join("diagnosis.json").display()
+        )?;
+        return Ok(());
+    }
+    let resolved_target = match validate_auto_fix_target(&plan.target) {
+        Ok(path) => path,
+        Err(err) => {
+            writeln!(writer, "Skipping auto-fix: {err:#}")?;
+            writeln!(
+                writer,
+                "Details saved in: {}",
+                dir.join("diagnosis.json").display()
+            )?;
+            return Ok(());
+        }
+    };
+    writeln!(writer, "Target:    {}", resolved_target.display())?;
+    writeln!(writer, "Fix plan:  {}\n", plan.intent)?;
+    if !interactive {
+        writeln!(
+            writer,
+            "Refusing to apply an auto-fix without interactive confirmation."
+        )?;
+        writeln!(
+            writer,
+            "Review {} and re-run `mend debug {id} --auto-fix` in a terminal, or run `mend patch new`.",
+            dir.join("diagnosis.json").display()
+        )?;
+        return Ok(());
+    }
+    write!(
+        writer,
+        "Proceed to build and apply this patch to {}? [y/N] ",
+        resolved_target.display()
+    )?;
+    writer.flush()?;
+    let mut answer = String::new();
+    let n = reader.read_line(&mut answer)?;
+    if n == 0 || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        writeln!(writer, "Skipped auto-fix. No files were changed.")?;
+        return Ok(());
+    }
+    writeln!(writer, "\nPreparing fix in an isolated workspace...")?;
+    writeln!(
+        writer,
+        "(Your password will be requested before any system file is changed.)\n"
+    )?;
+    apply_patch(&resolved_target, &plan.intent)?;
+    writeln!(
+        writer,
+        "\n✓ Fix applied and saved! You can reopen the app now."
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn debug_with<R, L>(
     conn: &rusqlite::Connection,
@@ -742,6 +1156,39 @@ fn debug_with<R, L>(
     no_launch: bool,
     fix: bool,
     wait: bool,
+    resolve_agent: R,
+    launch_agent: L,
+) -> Result<()>
+where
+    R: FnOnce() -> Result<(String, AgentConfig)>,
+    L: FnOnce(&str, &AgentConfig, &str, &Path, bool, i64) -> Result<String>,
+{
+    debug_with_options(
+        conn,
+        crash,
+        data_dir,
+        dir,
+        allow_core,
+        no_launch,
+        fix,
+        wait,
+        false,
+        resolve_agent,
+        launch_agent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn debug_with_options<R, L>(
+    conn: &rusqlite::Connection,
+    crash: &crate::db::Crash,
+    data_dir: &Path,
+    dir: &Path,
+    allow_core: bool,
+    no_launch: bool,
+    fix: bool,
+    wait: bool,
+    auto_fix: bool,
     resolve_agent: R,
     launch_agent: L,
 ) -> Result<()>
@@ -773,8 +1220,11 @@ where
         } else {
             include_str!("instructions.md")
         };
-        let instructions =
+        let mut instructions =
             instructions.replace("{{SOURCE_ADDENDUM}}", source_addendum(crash.source));
+        if auto_fix && !fix {
+            instructions.push_str(AUTO_FIX_ADDENDUM);
+        }
         std::fs::write(dir.join("INSTRUCTIONS.md"), instructions)?;
         if no_launch {
             println!("{}", dir.display());
@@ -1119,7 +1569,10 @@ fn ask_core_consent() -> Result<bool> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
-    eprint!("Include core-dump-derived backtrace data in the agent bundle? [y/N] ");
+    eprint!(
+        "Share detailed crash trace with your AI to help find the bug? \
+         (Passwords/tokens are stripped, but crash snapshots may still contain app data) [y/N] "
+    );
     io::stderr().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -2024,7 +2477,7 @@ mod tests {
         assert!(rendered_out.contains("1) claude"));
         assert!(rendered_out.contains("2) codex"));
         assert!(rendered_out.contains("3) aider"));
-        assert!(rendered_out.contains("Choose default agent [1-3] (default 1): "));
+        assert!(rendered_out.contains("Which AI should mend use? [1-3] (default 1): "));
         assert!(rendered_out.contains("Invalid selection \"0\""));
         assert!(rendered_out.contains("Invalid selection \"99\""));
 
@@ -2054,7 +2507,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome1, FirstRunOutcome::Saved("opencode".into()));
         let rendered1 = String::from_utf8(out1).unwrap();
-        assert!(rendered1.contains("Choose default agent [1] (default 1): "));
+        assert!(rendered1.contains("Which AI should mend use? [1] (default 1): "));
         let parsed1: AgentFile = toml::from_str(&std::fs::read_to_string(&path1).unwrap()).unwrap();
         assert_eq!(parsed1.default, "opencode");
 
@@ -2250,5 +2703,149 @@ mod tests {
         assert_eq!(recorded.agent, "codex");
         assert_eq!(recorded.outcome.as_deref(), Some("diagnosed"));
         assert_eq!(recorded.status.as_deref(), Some("diagnosed"));
+    }
+
+    #[test]
+    fn should_launch_inline_respects_force_new_window() {
+        assert!(should_launch_inline(true, true, false));
+        assert!(!should_launch_inline(true, true, true));
+        assert!(!should_launch_inline(true, false, false));
+        assert!(should_launch_inline(false, true, true));
+        assert!(should_launch_inline(false, false, true));
+    }
+
+    #[test]
+    fn spinner_messages_and_progress_bar_cover_all_workflows() {
+        let diag = spinner_messages_for_prompt("Investigate the crash described in crash.md");
+        assert!(diag.iter().any(|m| m.contains("crash")));
+        let fix = spinner_messages_for_prompt("Edit only under edited/ and write solve.md");
+        assert!(fix.iter().any(|m| m.contains("solve.md")));
+        let rebase = spinner_messages_for_prompt("Rebase patch obsidian/fix against updated files");
+        assert!(rebase.iter().any(|m| m.contains("update")));
+
+        for tick in 0..30 {
+            let bar = render_progress_bar(tick);
+            assert_eq!(bar.chars().count(), 12);
+            assert_eq!(bar.chars().filter(|&c| c == '█').count(), 3);
+        }
+    }
+
+    #[test]
+    fn validate_auto_fix_target_rejects_relative_directories_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("app.js");
+        std::fs::write(&regular, "console.log('ok');\n").unwrap();
+        let link = dir.path().join("link.js");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+
+        assert!(validate_auto_fix_target("").is_err());
+        assert!(validate_auto_fix_target("relative/app.js").is_err());
+        assert!(validate_auto_fix_target(&dir.path().to_string_lossy()).is_err());
+        assert!(validate_auto_fix_target(&link.to_string_lossy()).is_err());
+        assert_eq!(
+            validate_auto_fix_target(&regular.to_string_lossy()).unwrap(),
+            std::fs::canonicalize(&regular).unwrap()
+        );
+    }
+
+    #[test]
+    fn auto_fix_followup_requires_confirmation_and_handles_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("app.js");
+        std::fs::write(&target, "console.log('bug');\n").unwrap();
+
+        // Override proposals must NOT invoke file patching.
+        let override_diag = serde_json::json!({
+            "summary": "GPU crash on Wayland",
+            "fix": {
+                "ladder_level": "override",
+                "target": "demo-app",
+                "intent": "Pass --disable-gpu"
+            }
+        });
+        std::fs::write(dir.path().join("diagnosis.json"), override_diag.to_string()).unwrap();
+        let mut out = Vec::new();
+        let mut called = false;
+        run_auto_fix_followup_with(
+            7,
+            dir.path(),
+            true,
+            &mut io::Cursor::new(b"y\n"),
+            &mut out,
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!called);
+        assert!(String::from_utf8_lossy(&out).contains("mend patch override"));
+
+        // File patch requires interactive confirmation and respects "n".
+        let file_diag = serde_json::json!({
+            "summary": "Null dereference in handler",
+            "fix": {
+                "ladder_level": "file_patch",
+                "target": target.to_string_lossy(),
+                "intent": "Guard against null config"
+            }
+        });
+        std::fs::write(dir.path().join("diagnosis.json"), file_diag.to_string()).unwrap();
+
+        // Non-interactive must refuse without calling apply_patch.
+        out.clear();
+        run_auto_fix_followup_with(
+            7,
+            dir.path(),
+            false,
+            &mut io::Cursor::new(b"y\n"),
+            &mut out,
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!called);
+        assert!(String::from_utf8_lossy(&out).contains("interactive confirmation"));
+
+        // Interactive "n" skips applying.
+        out.clear();
+        run_auto_fix_followup_with(
+            7,
+            dir.path(),
+            true,
+            &mut io::Cursor::new(b"n\n"),
+            &mut out,
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!called);
+
+        // Interactive "y" proceeds with resolved canonical target.
+        out.clear();
+        let mut captured_target = None;
+        run_auto_fix_followup_with(
+            7,
+            dir.path(),
+            true,
+            &mut io::Cursor::new(b"y\n"),
+            &mut out,
+            |path, intent| {
+                captured_target = Some((path.to_path_buf(), intent.to_owned()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            captured_target,
+            Some((
+                std::fs::canonicalize(&target).unwrap(),
+                "Guard against null config".to_owned()
+            ))
+        );
     }
 }

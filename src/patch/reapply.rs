@@ -279,10 +279,9 @@ where
                 }
             }
             let diff = store::patch_dir(id).join("diff");
-            let check = Command::new("git")
+            let check = git_apply_command(&temp)
                 .args(["apply", "--check", "--unidiff-zero", "-p1"])
                 .arg(&diff)
-                .current_dir(&temp)
                 .stderr(std::process::Stdio::null())
                 .status()?;
             return Ok(if check.success() {
@@ -334,10 +333,9 @@ where
     }
     let diff = store::patch_dir(id).join("diff");
     // The per-patch summary reports the outcome; git's own errors are noise.
-    let check = Command::new("git")
+    let check = git_apply_command(&temp)
         .args(["apply", "--check", "--unidiff-zero", "-p1"])
         .arg(&diff)
-        .current_dir(&temp)
         .stderr(std::process::Stdio::null())
         .status()?;
     // Only exact (offset-tolerant) applies are automatic. A diff that needs
@@ -378,10 +376,9 @@ where
         validate_apply_target_grouping(&meta, &is_privileged)?;
         return Ok(ReapplyOutcome::WouldApply);
     }
-    let status = Command::new("git")
+    let status = git_apply_command(&temp)
         .args(["apply", "--unidiff-zero", "-p1"])
         .arg(&diff)
-        .current_dir(&temp)
         .status()?;
     ensure!(status.success(), "staged patch apply failed");
     for f in &mut meta.files {

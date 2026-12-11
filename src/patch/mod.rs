@@ -102,6 +102,38 @@ pub fn dispatch(cmd: PatchCommand) -> Result<i32> {
     }
 }
 
+/// Build a `git` command isolated from any enclosing Git repository (such as a
+/// user's `~/.git` dotfiles repo or a `MEND_HOME` located inside a checkout),
+/// so `git apply` always operates relative to `stage` rather than silently
+/// skipping hunks outside an ancestor worktree prefix.
+pub(super) fn git_apply_command(stage: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let mut ceilings = Vec::new();
+    if let Ok(canon) = fs::canonicalize(stage)
+        && let Some(parent) = canon.parent()
+    {
+        ceilings.push(parent.to_path_buf());
+    }
+    if let Some(parent) = stage.parent()
+        && !ceilings.iter().any(|p| p == parent)
+    {
+        ceilings.push(parent.to_path_buf());
+    }
+    if let Ok(joined) = std::env::join_paths(&ceilings) {
+        cmd.env("GIT_CEILING_DIRECTORIES", joined);
+    }
+    cmd.args(["-c", "core.symlinks=false", "-c", "core.autocrlf=false"])
+        .current_dir(stage);
+    cmd
+}
+
 /// Shared ordering and hash-chain verification used by both user-space and
 /// root-safe validation to decide if a file is covered by active later patches
 /// whose chain of `original_sha256 -> patched_sha256` transitions leads from
@@ -477,5 +509,48 @@ mod tests {
             "other",
             loader
         ));
+    }
+
+    #[test]
+    fn git_apply_command_applies_inside_enclosing_git_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("enclosing-repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let stage = repo.join("nested/mend-home/data/work/stage/mirror");
+        let staged_file = stage.join("opt/demo/app.py");
+        fs::create_dir_all(staged_file.parent().unwrap()).unwrap();
+        fs::write(&staged_file, "a = 1\nb = 2\n").unwrap();
+
+        let diff_path = dir.path().join("fix.diff");
+        fs::write(
+            &diff_path,
+            concat!(
+                "diff --git a/opt/demo/app.py b/opt/demo/app.py\n",
+                "--- a/opt/demo/app.py\n",
+                "+++ b/opt/demo/app.py\n",
+                "@@ -1,2 +1,2 @@\n",
+                " a = 1\n",
+                "-b = 2\n",
+                "+b = 42\n",
+            ),
+        )
+        .unwrap();
+
+        let status = git_apply_command(&stage)
+            .args(["apply", "--unidiff-zero", "-p1"])
+            .arg(&diff_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&staged_file).unwrap(), "a = 1\nb = 42\n");
     }
 }
