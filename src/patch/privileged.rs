@@ -3050,15 +3050,20 @@ index 0000000..e69de29\n";
         fs::write(&target, b"before\n").unwrap();
         fs::write(&staged, b"after\n").unwrap();
 
+        // Pin the original inode open so filesystems like ext4 cannot recycle
+        // `meta.ino()` immediately after atomic replacement unlinks it.
+        let _pin_original = fs::File::open(&target).unwrap();
         let meta = fs::symlink_metadata(&target).unwrap();
         write_verified_target_from_path(&target, &staged, 0o644, meta.dev(), meta.ino()).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"after\n");
 
         // After the atomic replace, the target has a new inode; reusing the old
-        // approved identity (with the old inode still different) must be rejected.
+        // approved identity (with the old inode pinned so it cannot be reused)
+        // must be rejected.
         let kept = root.join("kept-after.js");
         fs::rename(&target, &kept).unwrap();
         fs::write(&target, b"different-inode\n").unwrap();
+        assert_ne!(fs::symlink_metadata(&target).unwrap().ino(), meta.ino());
         let err = write_verified_target_from_path(&target, &staged, 0o644, meta.dev(), meta.ino())
             .unwrap_err();
         assert!(
