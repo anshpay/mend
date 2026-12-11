@@ -208,38 +208,138 @@ fn render_progress_bar(tick: usize) -> String {
     bar
 }
 
-fn read_capped_stream(mut reader: impl io::Read, max_bytes: usize) -> String {
-    use std::collections::VecDeque;
+struct RollingTail {
+    buf: std::collections::VecDeque<u8>,
+    max_bytes: usize,
+}
 
-    let mut buf = VecDeque::with_capacity(max_bytes.min(8192));
+impl RollingTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: std::collections::VecDeque::with_capacity(max_bytes.min(8192)),
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if self.max_bytes == 0 || data.is_empty() {
+            return;
+        }
+        let slice = if data.len() >= self.max_bytes {
+            self.buf.clear();
+            &data[data.len() - self.max_bytes..]
+        } else {
+            let overflow = (self.buf.len() + data.len()).saturating_sub(self.max_bytes);
+            self.buf.drain(..overflow);
+            data
+        };
+        self.buf.extend(slice);
+    }
+
+    fn into_string(self) -> String {
+        let bytes: Vec<u8> = self.buf.into_iter().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[cfg(test)]
+fn read_capped_stream(mut reader: impl io::Read, max_bytes: usize) -> String {
+    let mut tail = RollingTail::new(max_bytes);
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-            Ok(n) => {
-                if max_bytes == 0 {
-                    continue;
-                }
-                let slice = if n >= max_bytes {
-                    buf.clear();
-                    &chunk[n - max_bytes..n]
-                } else {
-                    let overflow = (buf.len() + n).saturating_sub(max_bytes);
-                    buf.drain(..overflow);
-                    &chunk[..n]
-                };
-                buf.extend(slice);
+            Ok(n) => tail.push(&chunk[..n]),
+        }
+    }
+    tail.into_string()
+}
+
+fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn drain_nonblocking_pipe<R: io::Read>(pipe: &mut Option<R>, tail: &mut RollingTail) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => tail.push(&chunk[..n]),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *pipe = None;
+                break;
             }
         }
     }
-    let bytes: Vec<u8> = buf.into_iter().collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn poll_pipe_fds(
+    out_fd: Option<std::os::unix::io::RawFd>,
+    err_fd: Option<std::os::unix::io::RawFd>,
+    timeout_ms: i32,
+) {
+    let mut fds = [
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut count: libc::nfds_t = 0;
+    if let Some(fd) = out_fd {
+        fds[count as usize].fd = fd;
+        count += 1;
+    }
+    if let Some(fd) = err_fd {
+        fds[count as usize].fd = fd;
+        count += 1;
+    }
+    if count == 0 {
+        if timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+        return;
+    }
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) };
 }
 
 fn run_headless_with_spinner(name: &str, argv: &[String], cwd: &Path, prompt: &str) -> Result<()> {
-    use std::time::{Duration, Instant};
+    const POST_EXIT_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+    run_headless_with_spinner_opts(name, argv, cwd, prompt, true, POST_EXIT_DRAIN_GRACE)
+}
+
+fn run_headless_with_spinner_opts(
+    name: &str,
+    argv: &[String],
+    cwd: &Path,
+    prompt: &str,
+    render_spinner: bool,
+    post_exit_drain_grace: std::time::Duration,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    use std::time::Instant;
 
     const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const MAX_CAPTURE_BYTES: usize = 256 * 1024;
@@ -253,14 +353,17 @@ fn run_headless_with_spinner(name: &str, argv: &[String], cwd: &Path, prompt: &s
         .spawn()
         .with_context(|| format!("launch agent {name}"))?;
 
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|out| std::thread::spawn(move || read_capped_stream(out, MAX_CAPTURE_BYTES)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| std::thread::spawn(move || read_capped_stream(err, MAX_CAPTURE_BYTES)));
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Some(ref pipe) = stdout_pipe {
+        set_nonblocking_fd(pipe.as_raw_fd()).context("set agent stdout nonblocking")?;
+    }
+    if let Some(ref pipe) = stderr_pipe {
+        set_nonblocking_fd(pipe.as_raw_fd()).context("set agent stderr nonblocking")?;
+    }
+
+    let mut out_tail = RollingTail::new(MAX_CAPTURE_BYTES);
+    let mut err_tail = RollingTail::new(MAX_CAPTURE_BYTES);
 
     let messages = spinner_messages_for_prompt(prompt);
     let started = Instant::now();
@@ -268,63 +371,92 @@ fn run_headless_with_spinner(name: &str, argv: &[String], cwd: &Path, prompt: &s
     let mut stderr = io::stderr();
 
     let status = loop {
+        drain_nonblocking_pipe(&mut stdout_pipe, &mut out_tail);
+        drain_nonblocking_pipe(&mut stderr_pipe, &mut err_tail);
         match child.try_wait()? {
             Some(status) => break status,
             None => {
-                let elapsed = started.elapsed();
-                let secs = elapsed.as_secs();
-                let frame = FRAMES[tick % FRAMES.len()];
-                let bar = render_progress_bar(tick / 2);
-                let msg_idx = ((elapsed.as_millis() / 3500) as usize).min(messages.len() - 1);
-                let msg = messages[msg_idx];
-                let _ = write!(
-                    stderr,
-                    "\r\x1b[2K\x1b[1;36m{frame}\x1b[0m \x1b[36m[{bar}]\x1b[0m \x1b[1m{msg}\x1b[0m \x1b[2m({secs}s · {name})\x1b[0m"
-                );
-                let _ = stderr.flush();
+                if render_spinner {
+                    let elapsed = started.elapsed();
+                    let secs = elapsed.as_secs();
+                    let frame = FRAMES[tick % FRAMES.len()];
+                    let bar = render_progress_bar(tick / 2);
+                    let msg_idx = ((elapsed.as_millis() / 3500) as usize).min(messages.len() - 1);
+                    let msg = messages[msg_idx];
+                    let _ = write!(
+                        stderr,
+                        "\r\x1b[2K\x1b[1;36m{frame}\x1b[0m \x1b[36m[{bar}]\x1b[0m \x1b[1m{msg}\x1b[0m \x1b[2m({secs}s · {name})\x1b[0m"
+                    );
+                    let _ = stderr.flush();
+                }
                 tick = tick.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(100));
+                poll_pipe_fds(
+                    stdout_pipe.as_ref().map(|p| p.as_raw_fd()),
+                    stderr_pipe.as_ref().map(|p| p.as_raw_fd()),
+                    100,
+                );
             }
         }
     };
 
-    let secs = started.elapsed().as_secs();
-    let captured_out = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let captured_err = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    let _ = write!(stderr, "\r\x1b[2K");
-    if status.success() {
-        let _ = writeln!(
-            stderr,
-            "\x1b[1;32m✓\x1b[0m Done with {name} \x1b[2m({secs}s)\x1b[0m"
+    // Bound post-exit draining so a background helper spawned by the agent that
+    // retains inherited stdout/stderr descriptors cannot hang mend indefinitely.
+    let drain_deadline = Instant::now() + post_exit_drain_grace;
+    loop {
+        drain_nonblocking_pipe(&mut stdout_pipe, &mut out_tail);
+        drain_nonblocking_pipe(&mut stderr_pipe, &mut err_tail);
+        if stdout_pipe.is_none() && stderr_pipe.is_none() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= drain_deadline {
+            break;
+        }
+        let remaining_ms = (drain_deadline - now).as_millis().clamp(1, 50) as i32;
+        poll_pipe_fds(
+            stdout_pipe.as_ref().map(|p| p.as_raw_fd()),
+            stderr_pipe.as_ref().map(|p| p.as_raw_fd()),
+            remaining_ms,
         );
-        let trimmed = captured_out.trim();
-        if !trimmed.is_empty() {
-            let lines: Vec<&str> = trimmed.lines().collect();
-            let start = lines.len().saturating_sub(12);
-            for line in &lines[start..] {
-                println!("{line}");
+    }
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+
+    let secs = started.elapsed().as_secs();
+    let captured_out = out_tail.into_string();
+    let captured_err = err_tail.into_string();
+
+    if render_spinner {
+        let _ = write!(stderr, "\r\x1b[2K");
+        if status.success() {
+            let _ = writeln!(
+                stderr,
+                "\x1b[1;32m✓\x1b[0m Done with {name} \x1b[2m({secs}s)\x1b[0m"
+            );
+            let trimmed = captured_out.trim();
+            if !trimmed.is_empty() {
+                let lines: Vec<&str> = trimmed.lines().collect();
+                let start = lines.len().saturating_sub(12);
+                for line in &lines[start..] {
+                    println!("{line}");
+                }
+            }
+        } else {
+            let _ = writeln!(
+                stderr,
+                "\x1b[1;31m✗\x1b[0m {name} failed \x1b[2m({secs}s)\x1b[0m"
+            );
+            let detail = if !captured_err.trim().is_empty() {
+                captured_err.trim()
+            } else {
+                captured_out.trim()
+            };
+            if !detail.is_empty() {
+                eprintln!("{detail}");
             }
         }
-    } else {
-        let _ = writeln!(
-            stderr,
-            "\x1b[1;31m✗\x1b[0m {name} failed \x1b[2m({secs}s)\x1b[0m"
-        );
-        let detail = if !captured_err.trim().is_empty() {
-            captured_err.trim()
-        } else {
-            captured_out.trim()
-        };
-        if !detail.is_empty() {
-            eprintln!("{detail}");
-        }
+        let _ = stderr.flush();
     }
-    let _ = stderr.flush();
     check_exit(status, &format!("agent {name}"))
 }
 
@@ -1021,7 +1153,9 @@ fn auto_fix_path_has_symlink_component(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn validate_auto_fix_target(raw: &str) -> Result<PathBuf> {
+fn validate_auto_fix_target(raw: &str) -> Result<crate::patch::ExpectedTargetIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "proposed fix target is empty");
     let path = Path::new(trimmed);
@@ -1060,12 +1194,24 @@ fn validate_auto_fix_target(raw: &str) -> Result<PathBuf> {
             sanitize_terminal_text(trimmed)
         )
     })?;
+    let canon_meta = std::fs::symlink_metadata(&canonical).with_context(|| {
+        format!(
+            "stat resolved fix target: {}",
+            sanitize_terminal_text(&canonical.to_string_lossy())
+        )
+    })?;
     ensure!(
-        canonical.is_file(),
-        "resolved fix target is not a regular file: {}",
+        canon_meta.file_type().is_file()
+            && canon_meta.dev() == meta.dev()
+            && canon_meta.ino() == meta.ino(),
+        "resolved fix target changed or is not a regular file: {}",
         sanitize_terminal_text(&canonical.to_string_lossy())
     );
-    Ok(canonical)
+    Ok(crate::patch::ExpectedTargetIdentity {
+        path: canonical,
+        dev: canon_meta.dev(),
+        ino: canon_meta.ino(),
+    })
 }
 
 fn is_target_user_writable(path: &Path) -> bool {
@@ -1078,8 +1224,8 @@ fn run_auto_fix_followup(
     agent: Option<&str>,
     dir: &Path,
 ) -> Result<()> {
-    // Acquire and drop stdin/stderr locks before invoking `capture_cmd` to avoid
-    // self-deadlocking if `capture_cmd` reads from stdin (e.g. first-run setup).
+    // Acquire and drop stdin/stderr locks before invoking `capture_cmd_verified`
+    // to avoid self-deadlocking if capture reads from stdin (e.g. first-run setup).
     let approved = {
         let stdin = io::stdin();
         let stderr = io::stderr();
@@ -1097,7 +1243,7 @@ fn run_auto_fix_followup(
             &mut writer,
         )?
     };
-    let Some((target, intent, needs_privilege)) = approved else {
+    let Some((target_identity, intent, needs_privilege)) = approved else {
         return Ok(());
     };
     eprintln!("\nPreparing fix in an isolated workspace...");
@@ -1108,8 +1254,8 @@ fn run_auto_fix_followup(
     } else {
         eprintln!("(Target is user-writable; changes will be applied directly after capture.)\n");
     }
-    crate::patch::capture_cmd(
-        &[target.to_string_lossy().into_owned()],
+    crate::patch::capture_cmd_verified(
+        &target_identity,
         None,
         agent,
         Some(id),
@@ -1133,7 +1279,7 @@ fn confirm_auto_fix_plan_with<R, W, U, O>(
     owner_package_of: O,
     reader: &mut R,
     writer: &mut W,
-) -> Result<Option<(PathBuf, String, bool)>>
+) -> Result<Option<(crate::patch::ExpectedTargetIdentity, String, bool)>>
 where
     R: BufRead,
     W: Write,
@@ -1210,7 +1356,7 @@ where
             return Ok(None);
         }
     }
-    if safe_intent.is_empty() {
+    if raw_intent.is_empty() || safe_intent.is_empty() {
         writeln!(
             writer,
             "No automatic file patch was proposed by the diagnosis."
@@ -1223,7 +1369,7 @@ where
         return Ok(None);
     }
     let resolved_target = match validate_auto_fix_target(raw_target) {
-        Ok(path) => path,
+        Ok(identity) => identity,
         Err(err) => {
             writeln!(writer, "Skipping auto-fix: {err:#}")?;
             writeln!(
@@ -1234,9 +1380,9 @@ where
             return Ok(None);
         }
     };
-    let display_target = sanitize_terminal_text(&resolved_target.to_string_lossy());
-    let user_writable = is_user_writable(&resolved_target);
-    let target_owner = owner_package_of(&resolved_target);
+    let display_target = sanitize_terminal_text(&resolved_target.path.to_string_lossy());
+    let user_writable = is_user_writable(&resolved_target.path);
+    let target_owner = owner_package_of(&resolved_target.path);
     let needs_privilege = target_owner.is_some() && !user_writable;
 
     writeln!(writer, "Target:    {display_target}")?;
@@ -1281,7 +1427,13 @@ where
         writeln!(writer, "Skipped auto-fix. No files were changed.")?;
         return Ok(None);
     }
-    Ok(Some((resolved_target, safe_intent, needs_privilege)))
+    // Preserve the original fix instruction (including significant whitespace)
+    // for execution; `safe_intent` is only for terminal display.
+    Ok(Some((
+        resolved_target,
+        raw_intent.to_owned(),
+        needs_privilege,
+    )))
 }
 
 #[cfg(test)]
@@ -2933,9 +3085,33 @@ mod tests {
         assert!(validate_auto_fix_target(&via_symlinked_parent.to_string_lossy()).is_err());
         assert!(validate_auto_fix_target(&with_parent_dir.to_string_lossy()).is_err());
         let canonical = std::fs::canonicalize(&regular).unwrap();
-        assert_eq!(
-            validate_auto_fix_target(&canonical.to_string_lossy()).unwrap(),
-            canonical
+        let validated = validate_auto_fix_target(&canonical.to_string_lossy()).unwrap();
+        assert_eq!(validated.path, canonical);
+    }
+
+    #[test]
+    fn headless_spinner_bounds_drain_when_grandchild_keeps_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            // Spawn a background helper inheriting stdout/stderr, then exit immediately.
+            "(sleep 10) & echo done; exit 0".into(),
+        ];
+        run_headless_with_spinner_opts(
+            "test-agent",
+            &argv,
+            dir.path(),
+            "Investigate crash.md",
+            false,
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "headless spinner hung waiting for grandchild stdout to close: {:?}",
+            started.elapsed()
         );
     }
 
@@ -3055,14 +3231,14 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&out).contains("mend patch override"));
 
-        // Valid diagnosed file_patch with ANSI escape sequences in summary/intent.
+        // Valid diagnosed file_patch with ANSI escape sequences and literal double spaces.
         std::fs::write(
             dir.path().join("diagnosis.json"),
             make_diag(
                 "diagnosed",
                 "file_patch",
                 &target.to_string_lossy(),
-                "Guard\x1b[31m against\r null config",
+                "Replace \"a  b\" with \"a b\"\x1b[31m",
                 "Null\x1b[2K deref",
             )
             .to_string(),
@@ -3108,9 +3284,9 @@ mod tests {
             .is_none()
         );
 
-        // Interactive "y" returns sanitized intent and canonical target.
+        // Interactive "y" preserves raw intent whitespace and returns bound target identity.
         out.clear();
-        let approved = confirm_auto_fix_plan_with(
+        let (identity, returned_intent, needs_priv) = confirm_auto_fix_plan_with(
             7,
             Some("demo"),
             dir.path(),
@@ -3120,10 +3296,10 @@ mod tests {
             &mut io::Cursor::new(b"y\n"),
             &mut out,
         )
+        .unwrap()
         .unwrap();
-        assert_eq!(
-            approved,
-            Some((target, "Guard against null config".to_owned(), true))
-        );
+        assert_eq!(identity.path, target);
+        assert_eq!(returned_intent, "Replace \"a  b\" with \"a b\"\x1b[31m");
+        assert!(needs_priv);
     }
 }

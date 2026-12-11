@@ -40,6 +40,8 @@ fn isolated_store_git(repo: &std::path::Path, safe: &str) -> Command {
             "-c",
             "core.autocrlf=false",
             "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
             "core.hooksPath=/dev/null",
         ])
         .current_dir(repo);
@@ -113,15 +115,31 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn clean_test_git(repo: &std::path::Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(repo);
+        cmd
+    }
+
     #[test]
     fn commit_ignores_gpgsign_and_failing_git_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("patches");
         std::fs::create_dir_all(&repo).unwrap();
         assert!(
-            Command::new("git")
+            clean_test_git(&repo)
                 .args(["init", "--quiet"])
-                .current_dir(&repo)
                 .status()
                 .unwrap()
                 .success()
@@ -131,14 +149,7 @@ mod tests {
             ["config", "commit.gpgsign", "true"],
             ["config", "gpg.program", "/bin/false"],
         ] {
-            assert!(
-                Command::new("git")
-                    .args(args)
-                    .current_dir(&repo)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            assert!(clean_test_git(&repo).args(args).status().unwrap().success());
         }
         let hooks_dir = repo.join(".git/hooks");
         std::fs::create_dir_all(&hooks_dir).unwrap();
@@ -149,9 +160,8 @@ mod tests {
         std::fs::write(repo.join("demo.txt"), "patched\n").unwrap();
         commit_in(&repo, "record test patch").unwrap();
 
-        let log = Command::new("git")
+        let log = clean_test_git(&repo)
             .args(["log", "-1", "--format=%s"])
-            .current_dir(&repo)
             .output()
             .unwrap();
         assert!(log.status.success());
@@ -165,9 +175,8 @@ mod tests {
         std::os::unix::fs::symlink(&repo, &link_repo).unwrap();
         std::fs::write(link_repo.join("second.txt"), "via symlink\n").unwrap();
         commit_in(&link_repo, "record symlinked patch").unwrap();
-        let log = Command::new("git")
+        let log = clean_test_git(&repo)
             .args(["log", "-1", "--format=%s"])
-            .current_dir(&repo)
             .output()
             .unwrap();
         assert!(log.status.success());

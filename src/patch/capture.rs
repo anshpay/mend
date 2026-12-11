@@ -1,6 +1,72 @@
 use super::fs_util::creation_order;
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+/// File identity bound at user-approval time so `--auto-fix` cannot be
+/// redirected via a symlink or file replacement between confirmation and write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpectedTargetIdentity {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+fn verify_expected_target_identity(expected: &ExpectedTargetIdentity) -> Result<()> {
+    ensure!(
+        !privileged::path_has_symlink_component(&expected.path)?,
+        "approved target now traverses or points to a symlink: {}",
+        expected.path.display()
+    );
+    let meta = fs::symlink_metadata(&expected.path).with_context(|| {
+        format!(
+            "approved target is no longer accessible: {}",
+            expected.path.display()
+        )
+    })?;
+    ensure!(
+        meta.file_type().is_file(),
+        "approved target is no longer a regular file: {}",
+        expected.path.display()
+    );
+    ensure!(
+        meta.dev() == expected.dev && meta.ino() == expected.ino,
+        "approved target changed identity before patching: {}",
+        expected.path.display()
+    );
+    Ok(())
+}
+
+fn copy_verified_target_snapshot(
+    target: &Path,
+    dest: &Path,
+    expected: &ExpectedTargetIdentity,
+) -> Result<()> {
+    ensure!(
+        !privileged::path_has_symlink_component(target)?,
+        "approved target now traverses or points to a symlink: {}",
+        target.display()
+    );
+    let mut src = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(target)
+        .with_context(|| format!("open approved target {}", target.display()))?;
+    let meta = src.metadata()?;
+    ensure!(
+        meta.file_type().is_file(),
+        "approved target is no longer a regular file: {}",
+        target.display()
+    );
+    ensure!(
+        meta.dev() == expected.dev && meta.ino() == expected.ino,
+        "approved target changed identity during snapshot: {}",
+        target.display()
+    );
+    let mut out =
+        fs::File::create(dest).with_context(|| format!("create snapshot {}", dest.display()))?;
+    io::copy(&mut src, &mut out).with_context(|| format!("snapshot {}", target.display()))?;
+    Ok(())
+}
 
 /// Atomically create a new patch directory so concurrent captures/imports/overrides
 /// racing on the same patch ID cannot overwrite or delete each other's files.
@@ -112,6 +178,7 @@ where
         None,
         &[],
         None,
+        None,
         before_create_patch_dir,
         write_file,
     )
@@ -139,8 +206,48 @@ pub(crate) fn capture_cmd(
         verify_cmd,
         file_filters,
         intent,
+        None,
         |_| Ok(()),
         apply::write_target_from_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_cmd_verified(
+    expected_identity: &ExpectedTargetIdentity,
+    name: Option<&str>,
+    agent: Option<&str>,
+    crash: Option<i64>,
+    manual: bool,
+    order: Option<i64>,
+    verify_cmd: Option<&str>,
+    file_filters: &[String],
+    intent: Option<&str>,
+) -> Result<()> {
+    verify_expected_target_identity(expected_identity)?;
+    let target_arg = expected_identity.path.to_string_lossy().into_owned();
+    let expected_for_write = expected_identity.clone();
+    capture_cmd_with(
+        &[target_arg],
+        name,
+        agent,
+        crash,
+        manual,
+        order,
+        verify_cmd,
+        file_filters,
+        intent,
+        Some(expected_identity),
+        |_| Ok(()),
+        move |dest, src, mode| {
+            ensure!(
+                dest == expected_for_write.path,
+                "refusing to write unexpected target: {}",
+                dest.display()
+            );
+            verify_expected_target_identity(&expected_for_write)?;
+            apply::write_target_from_path(dest, src, mode)
+        },
     )
 }
 
@@ -155,6 +262,7 @@ fn capture_cmd_with<B, W>(
     verify_cmd: Option<&str>,
     file_filters: &[String],
     intent: Option<&str>,
+    expected_identity: Option<&ExpectedTargetIdentity>,
     before_create_patch_dir: B,
     write_file: W,
 ) -> Result<()>
@@ -163,8 +271,19 @@ where
     W: FnMut(&Path, &Path, u32) -> Result<()>,
 {
     let crash_id = crash;
+    if let Some(expected) = expected_identity {
+        verify_expected_target_identity(expected)?;
+    }
     let (package, version, target_paths) = resolve_targets(targets, file_filters)?;
     ensure!(!target_paths.is_empty(), "no eligible regular files found");
+    if let Some(expected) = expected_identity {
+        ensure!(
+            target_paths.len() == 1 && target_paths[0] == expected.path,
+            "resolved targets did not match approved target {}",
+            expected.path.display()
+        );
+        verify_expected_target_identity(expected)?;
+    }
     let named_id = name.map(|name| format!("{package}/{}", slug(name)));
     if let Some(id) = named_id.as_deref() {
         validate_id(id)?;
@@ -203,6 +322,9 @@ where
         let original = source_dir.join(rel);
         let edited = edited_dir.join(rel);
         if target.extension().is_some_and(|e| e == "asar") {
+            if let Some(expected) = expected_identity {
+                verify_expected_target_identity(expected)?;
+            }
             asar::extract(target, &original)
                 .with_context(|| format!("extract {}", target.display()))?;
             fs::create_dir_all(&edited)?;
@@ -211,8 +333,12 @@ where
         } else {
             fs::create_dir_all(original.parent().unwrap())?;
             fs::create_dir_all(edited.parent().unwrap())?;
-            fs::copy(target, &original)
-                .with_context(|| format!("snapshot {}", target.display()))?;
+            if let Some(expected) = expected_identity {
+                copy_verified_target_snapshot(target, &original, expected)?;
+            } else {
+                fs::copy(target, &original)
+                    .with_context(|| format!("snapshot {}", target.display()))?;
+            }
             fs::copy(&original, &edited)?;
         }
         originals.push((
@@ -1750,5 +1876,39 @@ mod tests {
         );
         assert!(patch_dir_partial.join("meta.toml").is_file());
         assert_eq!(fs::read_to_string(&f1).unwrap(), "external-later-edit\n");
+    }
+
+    #[test]
+    fn capture_cmd_verified_rejects_swapped_symlink_or_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = fs::canonicalize(dir.path()).unwrap();
+        let target = real_root.join("app.js");
+        let decoy = real_root.join("decoy.js");
+        fs::write(&target, "original\n").unwrap();
+        fs::write(&decoy, "secret\n").unwrap();
+
+        let meta = fs::symlink_metadata(&target).unwrap();
+        let approved = ExpectedTargetIdentity {
+            path: target.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+
+        // Case 1: Target replaced by a symlink before capture starts.
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&decoy, &target).unwrap();
+        let err = capture_cmd_verified(&approved, None, None, None, true, None, None, &[], None)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "secret\n");
+
+        // Case 2: Target replaced by a new regular file (different inode).
+        fs::remove_file(&target).unwrap();
+        fs::write(&target, "replaced\n").unwrap();
+        let err = capture_cmd_verified(&approved, None, None, None, true, None, None, &[], None)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("changed identity"), "{err:#}");
     }
 }

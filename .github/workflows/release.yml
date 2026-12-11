@@ -15,16 +15,19 @@ jobs:
   validate-tag:
     name: Validate release tag
     runs-on: ubuntu-latest
+    outputs:
+      is_prerelease: ${{ steps.check-tag.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Verify SemVer tag matches Cargo.toml version
+        id: check-tag
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag format: ${TAG}" >&2
             exit 1
           fi
@@ -32,6 +35,13 @@ jobs:
           if [[ "${TAG#v}" != "${CARGO_VERSION}" ]]; then
             echo "Tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}" >&2
             exit 1
+          fi
+          # Strip optional +build metadata before checking for a -prerelease suffix.
+          VERSION_NO_META="${CARGO_VERSION%%+*}"
+          if [[ "${VERSION_NO_META}" == *-* ]]; then
+            echo "is_prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_prerelease=false" >> "${GITHUB_OUTPUT}"
           fi
 
   build-linux-x86_64:
@@ -165,6 +175,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          prerelease: ${{ needs.validate-tag.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             release-artifacts/*.tar.gz

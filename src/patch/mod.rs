@@ -129,7 +129,11 @@ pub(super) fn git_apply_command(stage: &Path) -> Command {
             .env_remove("GIT_CONFIG");
         c
     };
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+    // Pointing GIT_DIR at /dev/null unconditionally disables enclosing-repo
+    // discovery for `git apply`, including when `stage` contains `:` (which
+    // Unix `GIT_CEILING_DIRECTORIES` cannot represent).
+    cmd.env("GIT_DIR", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
     let mut ceilings = Vec::new();
     if let Ok(canon) = fs::canonicalize(stage)
@@ -327,7 +331,7 @@ pub(crate) use apply::{
     diff_patch, edit_patch, export_patch, import_patch, list_patches_cmd, remove_patch,
     verify_patches_cmd,
 };
-pub(crate) use capture::capture_cmd;
+pub(crate) use capture::{ExpectedTargetIdentity, capture_cmd, capture_cmd_verified};
 #[cfg(test)]
 use capture::{capture, copy_tree, make_diff, tree_diff};
 pub(crate) use fs_util::validate_id;
@@ -534,17 +538,23 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         assert!(
             Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .args(["init", "-q"])
                 .current_dir(&repo)
                 .status()
                 .unwrap()
                 .success()
         );
-
-        let stage = repo.join("nested/mend-home/data/work/stage/mirror");
-        let staged_file = stage.join("opt/demo/app.py");
-        fs::create_dir_all(staged_file.parent().unwrap()).unwrap();
-        fs::write(&staged_file, "a = 1\nb = 2\n").unwrap();
 
         let diff_path = dir.path().join("fix.diff");
         fs::write(
@@ -561,12 +571,28 @@ mod tests {
         )
         .unwrap();
 
-        let status = git_apply_command(&stage)
-            .args(["apply", "--unidiff-zero", "-p1"])
-            .arg(&diff_path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(fs::read_to_string(&staged_file).unwrap(), "a = 1\nb = 42\n");
+        for rel_stage in [
+            "nested/mend-home/data/work/stage/mirror",
+            "nested:with:colon/mend-home/data/work/stage/mirror",
+        ] {
+            let stage = repo.join(rel_stage);
+            let staged_file = stage.join("opt/demo/app.py");
+            fs::create_dir_all(staged_file.parent().unwrap()).unwrap();
+            fs::write(&staged_file, "a = 1\nb = 2\n").unwrap();
+
+            let status = git_apply_command(&stage)
+                .args([
+                    "apply",
+                    "--unidiff-zero",
+                    "--whitespace=nowarn",
+                    "-p1",
+                    "--",
+                ])
+                .arg(&diff_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "stage {rel_stage} failed");
+            assert_eq!(fs::read_to_string(&staged_file).unwrap(), "a = 1\nb = 42\n");
+        }
     }
 }

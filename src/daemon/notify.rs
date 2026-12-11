@@ -315,6 +315,7 @@ fn detached_action_argv(argv: &[String], systemd_run: Option<&Path>) -> Vec<Stri
             wrapped.push(format!("--setenv={key}={value}"));
         }
     }
+    wrapped.push("--expand-environment=no".into());
     wrapped.push("--".into());
     wrapped.extend_from_slice(argv);
     wrapped
@@ -510,6 +511,12 @@ fn build_terminal_argv_for_launch(
                 argv.push("--wait".into());
             }
             argv.push("--".into());
+        }
+        "konsole" => {
+            if wait {
+                argv.push("--separate".into());
+            }
+            argv.push("-e".into());
         }
         "xfce4-terminal" => {
             if wait {
@@ -1111,6 +1118,7 @@ mod tests {
             ]
         );
         let sep = wrapped.iter().position(|a| a == "--").unwrap();
+        assert_eq!(wrapped[sep - 1], "--expand-environment=no");
         assert_eq!(&wrapped[sep + 1..], cmd.as_slice());
     }
 
@@ -1169,6 +1177,21 @@ mod tests {
         );
 
         let cmd = vec!["mend".into(), "debug".into(), "42".into()];
+        assert_eq!(
+            build_terminal_argv_for_launch("konsole", Path::new("/usr/bin/konsole"), &cmd, false),
+            vec!["/usr/bin/konsole", "-e", "mend", "debug", "42"]
+        );
+        assert_eq!(
+            build_terminal_argv_for_launch("konsole", Path::new("/usr/bin/konsole"), &cmd, true),
+            vec![
+                "/usr/bin/konsole",
+                "--separate",
+                "-e",
+                "mend",
+                "debug",
+                "42",
+            ]
+        );
         assert_eq!(
             build_terminal_argv_for_launch(
                 "xfce4-terminal",

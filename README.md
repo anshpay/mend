@@ -28,8 +28,11 @@ mend crashes
 mend debug <id>
 ```
 
-> Tip: set `MEND_HOME=/tmp/mend-sandbox` to keep all state isolated while trying
-> `mend` out.
+> Tip: set `MEND_HOME=/tmp/mend-sandbox` to isolate CLI commands in a scratch
+> directory. Note that `mendd.service` runs under `systemd --user` with the
+> default state directory unless you also set `Environment=MEND_HOME=...` on
+> the unit (via `systemctl --user edit mendd.service`) or run
+> `MEND_HOME=/tmp/mend-sandbox mend daemon` directly.
 
 ## Commands
 
@@ -37,7 +40,7 @@ mend debug <id>
 mend daemon                                       # crash watcher (systemd user unit: dist/mendd.service)
 mend crashes [--program P] [--source S] [--grouped] [--json]
 mend groups list|mute|unmute|resolve              # manage deduplicated crash groups
-mend debug <id> [--agent NAME] [--fix] [--auto-fix] [--wait]  # build context bundle, launch agent
+mend debug <id> [--agent NAME] [--fix | --auto-fix] [--wait]  # build context bundle, launch agent
 mend diagnoses <id> [--json]                      # show/validate saved diagnosis
 mend report <id> [-o FILE]                        # redacted Markdown upstream bug report
 mend run <cmd...>                                 # record Python/Node/etc. failures with stderr
