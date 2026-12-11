@@ -11,7 +11,7 @@ multi-distro installation, and [SECURITY.md](SECURITY.md) for the security model
 ## Quickstart
 
 ```sh
-# 1. Build and install (requires Rust 1.88+ / Edition 2024; see dist/README.md for distro hooks)
+# 1. Build and install (requires Rust 1.89+ / Edition 2024; see dist/README.md for distro hooks)
 cargo build --release
 sudo install -Dm755 target/release/mend /usr/bin/mend
 
@@ -65,7 +65,7 @@ mend completions bash|zsh|fish                    # generate shell completion sc
 
 ## Building
 
-Requires **Linux** and **Rust 1.88+** (Rust Edition 2024). Prebuilt release
+Requires **Linux** and **Rust 1.89+** (Rust Edition 2024). Prebuilt release
 binaries are published on the GitHub Releases page for each tagged release.
 
 ```sh

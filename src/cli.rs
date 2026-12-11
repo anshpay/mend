@@ -1127,6 +1127,10 @@ mod tests {
         // reapply --plan conflicts with --record, --stdin, --dry-run (but allows --pkgs)
         assert!(Cli::try_parse_from(["mend", "reapply", "--plan", "--stdin"]).is_err());
         assert!(Cli::try_parse_from(["mend", "reapply", "--plan", "--dry-run"]).is_err());
+
+        // debug --auto-fix conflicts with --no-launch and --fix
+        assert!(Cli::try_parse_from(["mend", "debug", "1", "--auto-fix", "--no-launch"]).is_err());
+        assert!(Cli::try_parse_from(["mend", "debug", "1", "--auto-fix", "--fix"]).is_err());
     }
 
     #[test]

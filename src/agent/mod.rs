@@ -163,7 +163,7 @@ fn should_launch_inline(spec_terminal: bool, interactive: bool, force_new_window
 
 fn spinner_messages_for_prompt(prompt: &str) -> &'static [&'static str] {
     let lower = prompt.to_ascii_lowercase();
-    if lower.contains("rebase") {
+    if lower.starts_with("re-derive this patch") {
         &[
             "Reading solve.md from your previous fix...",
             "Comparing against the updated app...",
@@ -209,20 +209,33 @@ fn render_progress_bar(tick: usize) -> String {
 }
 
 fn read_capped_stream(mut reader: impl io::Read, max_bytes: usize) -> String {
-    let mut buf = Vec::new();
+    use std::collections::VecDeque;
+
+    let mut buf = VecDeque::with_capacity(max_bytes.min(8192));
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
             Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = (max_bytes - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
+                if max_bytes == 0 {
+                    continue;
                 }
+                let slice = if n >= max_bytes {
+                    buf.clear();
+                    &chunk[n - max_bytes..n]
+                } else {
+                    let overflow = (buf.len() + n).saturating_sub(max_bytes);
+                    buf.drain(..overflow);
+                    &chunk[..n]
+                };
+                buf.extend(slice);
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    let bytes: Vec<u8> = buf.into_iter().collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn run_headless_with_spinner(name: &str, argv: &[String], cwd: &Path, prompt: &str) -> Result<()> {
@@ -853,7 +866,7 @@ fn launch_resolved(
     } else {
         let term_argv = crate::daemon::notify::terminal_argv_for_launch(argv, wait);
         if &term_argv == argv {
-            bail!("no supported terminal found (set TERMINAL)");
+            bail!("no supported terminal found (set MEND_TERMINAL or TERMINAL)");
         }
         let mut command = Command::new(&term_argv[0]);
         command
@@ -918,7 +931,7 @@ pub fn debug(
         },
     )?;
     if auto_fix {
-        return run_auto_fix_followup(id, agent, &dir);
+        return run_auto_fix_followup(id, crash.package.as_deref(), agent, &dir);
     }
     Ok(())
 }
@@ -936,50 +949,76 @@ However, after diagnosing the crash, populate the `fix` object in `diagnosis.jso
 You may run read-only inspection commands (such as checking process command lines, logs, or installed app files) to determine the exact target and fix plan.
 "#;
 
-#[derive(Debug, PartialEq, Eq)]
-struct AutoFixPlan {
-    summary: String,
-    ladder_level: String,
-    target: String,
-    intent: String,
+/// Strip ANSI escape sequences and control characters from untrusted LLM text
+/// before printing it in an interactive confirmation prompt.
+fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Other 2-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if ch == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
 }
 
-fn extract_auto_fix_plan(dir: &Path) -> Result<AutoFixPlan> {
-    let path = dir.join("diagnosis.json");
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-    let summary = val
-        .get("summary")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let fix = val.get("fix");
-    let ladder_level = fix
-        .and_then(|f| f.get("ladder_level"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("none")
-        .trim()
-        .to_ascii_lowercase();
-    let target = fix
-        .and_then(|f| f.get("target"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let intent = fix
-        .and_then(|f| f.get("intent"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    Ok(AutoFixPlan {
-        summary,
-        ladder_level,
-        target,
-        intent,
-    })
+fn auto_fix_path_has_symlink_component(path: &Path) -> Result<bool> {
+    if !path.is_absolute() {
+        return Ok(true);
+    }
+    let mut current = PathBuf::from("/");
+    for component in path.components().skip(1) {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
 }
 
 fn validate_auto_fix_target(raw: &str) -> Result<PathBuf> {
@@ -988,101 +1027,190 @@ fn validate_auto_fix_target(raw: &str) -> Result<PathBuf> {
     let path = Path::new(trimmed);
     ensure!(
         path.is_absolute(),
-        "proposed fix target must be an absolute path: {trimmed}"
+        "proposed fix target must be an absolute path: {}",
+        sanitize_terminal_text(trimmed)
     );
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("proposed fix target does not exist: {trimmed}"))?;
+    ensure!(
+        path.components().all(|component| !matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )),
+        "proposed fix target must not contain relative path components: {}",
+        sanitize_terminal_text(trimmed)
+    );
+    ensure!(
+        !auto_fix_path_has_symlink_component(path)?,
+        "proposed fix target must not traverse or point to a symlink: {}",
+        sanitize_terminal_text(trimmed)
+    );
+    let meta = std::fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "proposed fix target does not exist: {}",
+            sanitize_terminal_text(trimmed)
+        )
+    })?;
     ensure!(
         meta.file_type().is_file(),
-        "proposed fix target must be a regular file (not a directory, symlink, or special file): {trimmed}"
+        "proposed fix target must be a regular file (not a directory, symlink, or special file): {}",
+        sanitize_terminal_text(trimmed)
     );
-    let canonical = std::fs::canonicalize(path)
-        .with_context(|| format!("resolve proposed fix target: {trimmed}"))?;
+    let canonical = std::fs::canonicalize(path).with_context(|| {
+        format!(
+            "resolve proposed fix target: {}",
+            sanitize_terminal_text(trimmed)
+        )
+    })?;
     ensure!(
         canonical.is_file(),
         "resolved fix target is not a regular file: {}",
-        canonical.display()
+        sanitize_terminal_text(&canonical.to_string_lossy())
     );
     Ok(canonical)
 }
 
-fn run_auto_fix_followup(id: i64, agent: Option<&str>, dir: &Path) -> Result<()> {
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
-    let mut reader = stdin.lock();
-    let mut writer = io::stderr().lock();
-    run_auto_fix_followup_with(
-        id,
-        dir,
-        interactive,
-        &mut reader,
-        &mut writer,
-        |target, intent| {
-            crate::patch::capture_cmd(
-                &[target.to_string_lossy().into_owned()],
-                None,
-                agent,
-                Some(id),
-                false,
-                None,
-                None,
-                &[],
-                Some(intent),
-            )
-        },
-    )
+fn is_target_user_writable(path: &Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
-fn run_auto_fix_followup_with<R, W, A>(
+fn run_auto_fix_followup(
     id: i64,
+    crash_package: Option<&str>,
+    agent: Option<&str>,
+    dir: &Path,
+) -> Result<()> {
+    // Acquire and drop stdin/stderr locks before invoking `capture_cmd` to avoid
+    // self-deadlocking if `capture_cmd` reads from stdin (e.g. first-run setup).
+    let approved = {
+        let stdin = io::stdin();
+        let stderr = io::stderr();
+        let interactive = stdin.is_terminal() && stderr.is_terminal();
+        let mut reader = stdin.lock();
+        let mut writer = stderr.lock();
+        confirm_auto_fix_plan_with(
+            id,
+            crash_package,
+            dir,
+            interactive,
+            is_target_user_writable,
+            |target| crate::pkg::owning_package(target).map(|(pkg, _)| pkg),
+            &mut reader,
+            &mut writer,
+        )?
+    };
+    let Some((target, intent, needs_privilege)) = approved else {
+        return Ok(());
+    };
+    eprintln!("\nPreparing fix in an isolated workspace...");
+    if needs_privilege {
+        eprintln!(
+            "(Your password will be requested via pkexec before any system file is changed.)\n"
+        );
+    } else {
+        eprintln!("(Target is user-writable; changes will be applied directly after capture.)\n");
+    }
+    crate::patch::capture_cmd(
+        &[target.to_string_lossy().into_owned()],
+        None,
+        agent,
+        Some(id),
+        false,
+        None,
+        None,
+        &[],
+        Some(&intent),
+    )?;
+    eprintln!("\n✓ Fix applied and saved! You can reopen the app now.");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_auto_fix_plan_with<R, W, U, O>(
+    id: i64,
+    crash_package: Option<&str>,
     dir: &Path,
     interactive: bool,
+    is_user_writable: U,
+    owner_package_of: O,
     reader: &mut R,
     writer: &mut W,
-    apply_patch: A,
-) -> Result<()>
+) -> Result<Option<(PathBuf, String, bool)>>
 where
     R: BufRead,
     W: Write,
-    A: FnOnce(&Path, &str) -> Result<()>,
+    U: FnOnce(&Path) -> bool,
+    O: FnOnce(&Path) -> Option<String>,
 {
-    let plan = match extract_auto_fix_plan(dir) {
-        Ok(plan) => plan,
+    let diagnosis = match read_diagnosis(dir) {
+        Ok(diagnosis) => diagnosis,
         Err(err) => {
             writeln!(
                 writer,
-                "\nRead-only diagnosis finished, but could not read a fix plan ({err:#})."
+                "\nRead-only diagnosis finished, but diagnosis.json failed validation ({err:#})."
             )?;
             writeln!(writer, "Bundle saved at: {}", dir.display())?;
-            return Ok(());
+            return Ok(None);
         }
     };
-    if !plan.summary.is_empty() {
-        writeln!(writer, "\nDiagnosis: {}", plan.summary)?;
+    let summary = sanitize_terminal_text(&diagnosis.summary);
+    if !summary.is_empty() {
+        writeln!(writer, "\nDiagnosis: {summary}")?;
     }
-    if plan.ladder_level == "override" {
+    if diagnosis.status != DiagnosisStatus::Diagnosed {
         writeln!(
             writer,
-            "The diagnosis recommends a launch override rather than a file patch."
-        )?;
-        if !plan.target.is_empty() {
-            writeln!(writer, "Target:    {}", plan.target)?;
-        }
-        if !plan.intent.is_empty() {
-            writeln!(writer, "Plan:      {}", plan.intent)?;
-        }
-        writeln!(
-            writer,
-            "Apply it explicitly with `mend patch override <target> --name <name> [--env K=V] [--flag X]`."
+            "Skipping auto-fix: diagnosis status is `{}` (must be `diagnosed`).",
+            diagnosis.status
         )?;
         writeln!(
             writer,
             "Details saved in: {}",
             dir.join("diagnosis.json").display()
         )?;
-        return Ok(());
+        return Ok(None);
     }
-    if plan.ladder_level != "file_patch" || plan.intent.is_empty() {
+    let raw_target = diagnosis.fix.target.trim();
+    let raw_intent = diagnosis.fix.intent.trim();
+    let safe_target = sanitize_terminal_text(raw_target);
+    let safe_intent = sanitize_terminal_text(raw_intent);
+
+    match diagnosis.fix.ladder_level {
+        FixLevel::Override => {
+            writeln!(
+                writer,
+                "The diagnosis recommends a launch override rather than a file patch."
+            )?;
+            if !safe_target.is_empty() {
+                writeln!(writer, "Target:    {safe_target}")?;
+            }
+            if !safe_intent.is_empty() {
+                writeln!(writer, "Plan:      {safe_intent}")?;
+            }
+            writeln!(
+                writer,
+                "Apply it explicitly with `mend patch override <target> --name <name> [--env K=V] [--flag X]`."
+            )?;
+            writeln!(
+                writer,
+                "Details saved in: {}",
+                dir.join("diagnosis.json").display()
+            )?;
+            return Ok(None);
+        }
+        FixLevel::FilePatch => {}
+        FixLevel::None | FixLevel::SourceRebuild => {
+            writeln!(
+                writer,
+                "No automatic file patch was proposed by the diagnosis."
+            )?;
+            writeln!(
+                writer,
+                "Details saved in: {}",
+                dir.join("diagnosis.json").display()
+            )?;
+            return Ok(None);
+        }
+    }
+    if safe_intent.is_empty() {
         writeln!(
             writer,
             "No automatic file patch was proposed by the diagnosis."
@@ -1092,9 +1220,9 @@ where
             "Details saved in: {}",
             dir.join("diagnosis.json").display()
         )?;
-        return Ok(());
+        return Ok(None);
     }
-    let resolved_target = match validate_auto_fix_target(&plan.target) {
+    let resolved_target = match validate_auto_fix_target(raw_target) {
         Ok(path) => path,
         Err(err) => {
             writeln!(writer, "Skipping auto-fix: {err:#}")?;
@@ -1103,11 +1231,33 @@ where
                 "Details saved in: {}",
                 dir.join("diagnosis.json").display()
             )?;
-            return Ok(());
+            return Ok(None);
         }
     };
-    writeln!(writer, "Target:    {}", resolved_target.display())?;
-    writeln!(writer, "Fix plan:  {}\n", plan.intent)?;
+    let display_target = sanitize_terminal_text(&resolved_target.to_string_lossy());
+    let user_writable = is_user_writable(&resolved_target);
+    let target_owner = owner_package_of(&resolved_target);
+    let needs_privilege = target_owner.is_some() && !user_writable;
+
+    writeln!(writer, "Target:    {display_target}")?;
+    writeln!(writer, "Fix plan:  {safe_intent}")?;
+    if let Some(expected_pkg) = crash_package
+        && target_owner.as_deref() != Some(expected_pkg)
+    {
+        let owner_desc = target_owner.as_deref().unwrap_or("unowned / user file");
+        writeln!(
+            writer,
+            "Warning:   target owner ({owner_desc}) differs from crashed package ({expected_pkg})."
+        )?;
+    }
+    if user_writable {
+        writeln!(
+            writer,
+            "Warning:   target is user-writable and will be modified directly without a pkexec prompt."
+        )?;
+    }
+    writeln!(writer)?;
+
     if !interactive {
         writeln!(
             writer,
@@ -1118,31 +1268,20 @@ where
             "Review {} and re-run `mend debug {id} --auto-fix` in a terminal, or run `mend patch new`.",
             dir.join("diagnosis.json").display()
         )?;
-        return Ok(());
+        return Ok(None);
     }
     write!(
         writer,
-        "Proceed to build and apply this patch to {}? [y/N] ",
-        resolved_target.display()
+        "Proceed to build and apply this patch to {display_target}? [y/N] "
     )?;
     writer.flush()?;
     let mut answer = String::new();
     let n = reader.read_line(&mut answer)?;
     if n == 0 || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         writeln!(writer, "Skipped auto-fix. No files were changed.")?;
-        return Ok(());
+        return Ok(None);
     }
-    writeln!(writer, "\nPreparing fix in an isolated workspace...")?;
-    writeln!(
-        writer,
-        "(Your password will be requested before any system file is changed.)\n"
-    )?;
-    apply_patch(&resolved_target, &plan.intent)?;
-    writeln!(
-        writer,
-        "\n✓ Fix applied and saved! You can reopen the app now."
-    )?;
-    Ok(())
+    Ok(Some((resolved_target, safe_intent, needs_privilege)))
 }
 
 #[cfg(test)]
@@ -2720,7 +2859,16 @@ mod tests {
         assert!(diag.iter().any(|m| m.contains("crash")));
         let fix = spinner_messages_for_prompt("Edit only under edited/ and write solve.md");
         assert!(fix.iter().any(|m| m.contains("solve.md")));
-        let rebase = spinner_messages_for_prompt("Rebase patch obsidian/fix against updated files");
+        let tweak_with_rebase_word =
+            spinner_messages_for_prompt("Edit files in edited/ to fix rebase button text");
+        assert!(
+            tweak_with_rebase_word
+                .iter()
+                .any(|m| m.contains("solve.md"))
+        );
+        let rebase = spinner_messages_for_prompt(
+            "Re-derive this patch for current installed files. Read solve.md.",
+        );
         assert!(rebase.iter().any(|m| m.contains("update")));
 
         for tick in 0..30 {
@@ -2731,121 +2879,251 @@ mod tests {
     }
 
     #[test]
+    fn read_capped_stream_retains_tail_and_handles_eintr() {
+        struct InterruptingReader {
+            chunks: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        }
+        impl io::Read for InterruptingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(next) = self.chunks.pop_front() else {
+                    return Ok(0);
+                };
+                let bytes = next?;
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+        }
+
+        let reader = InterruptingReader {
+            chunks: std::collections::VecDeque::from([
+                Ok(b"aaaa".to_vec()),
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(b"bbbb".to_vec()),
+                Ok(b"cccc".to_vec()),
+            ]),
+        };
+        assert_eq!(read_capped_stream(reader, 6), "bbcccc");
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_and_control_sequences() {
+        let raw = "Normal\x1b[31mRed\x1b[0m\rSpoofed\x1b]0;title\x07\nLine2\x00";
+        assert_eq!(sanitize_terminal_text(raw), "NormalRed Spoofed Line2");
+    }
+
+    #[test]
     fn validate_auto_fix_target_rejects_relative_directories_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let regular = dir.path().join("app.js");
+        let real_sub = dir.path().join("real");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let regular = real_sub.join("app.js");
         std::fs::write(&regular, "console.log('ok');\n").unwrap();
-        let link = dir.path().join("link.js");
-        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        let leaf_link = dir.path().join("link.js");
+        std::os::unix::fs::symlink(&regular, &leaf_link).unwrap();
+        let dir_link = dir.path().join("linked-dir");
+        std::os::unix::fs::symlink(&real_sub, &dir_link).unwrap();
+        let via_symlinked_parent = dir_link.join("app.js");
+        let with_parent_dir = dir.path().join("real/../real/app.js");
 
         assert!(validate_auto_fix_target("").is_err());
         assert!(validate_auto_fix_target("relative/app.js").is_err());
         assert!(validate_auto_fix_target(&dir.path().to_string_lossy()).is_err());
-        assert!(validate_auto_fix_target(&link.to_string_lossy()).is_err());
+        assert!(validate_auto_fix_target(&leaf_link.to_string_lossy()).is_err());
+        assert!(validate_auto_fix_target(&via_symlinked_parent.to_string_lossy()).is_err());
+        assert!(validate_auto_fix_target(&with_parent_dir.to_string_lossy()).is_err());
+        let canonical = std::fs::canonicalize(&regular).unwrap();
         assert_eq!(
-            validate_auto_fix_target(&regular.to_string_lossy()).unwrap(),
-            std::fs::canonicalize(&regular).unwrap()
+            validate_auto_fix_target(&canonical.to_string_lossy()).unwrap(),
+            canonical
         );
     }
 
     #[test]
-    fn auto_fix_followup_requires_confirmation_and_handles_overrides() {
+    fn auto_fix_followup_validates_schema_status_escapes_and_confirmation() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("app.js");
+        let target = std::fs::canonicalize(dir.path()).unwrap().join("app.js");
         std::fs::write(&target, "console.log('bug');\n").unwrap();
 
-        // Override proposals must NOT invoke file patching.
-        let override_diag = serde_json::json!({
-            "summary": "GPU crash on Wayland",
-            "fix": {
-                "ladder_level": "override",
-                "target": "demo-app",
-                "intent": "Pass --disable-gpu"
-            }
-        });
-        std::fs::write(dir.path().join("diagnosis.json"), override_diag.to_string()).unwrap();
-        let mut out = Vec::new();
-        let mut called = false;
-        run_auto_fix_followup_with(
-            7,
-            dir.path(),
-            true,
-            &mut io::Cursor::new(b"y\n"),
-            &mut out,
-            |_, _| {
-                called = true;
-                Ok(())
-            },
+        let make_diag = |status: &str, level: &str, tgt: &str, intent: &str, summary: &str| {
+            serde_json::json!({
+                "schema_version": 1,
+                "classification": "app_bug",
+                "status": status,
+                "summary": summary,
+                "root_cause": {
+                    "statement": "Null dereference",
+                    "confidence": 0.9,
+                    "evidence_for": ["stack"],
+                    "evidence_against": [],
+                    "unknowns": []
+                },
+                "reproduction": {"status": "not_attempted", "details": ""},
+                "recurrence": {"status": "unknown", "count": 0, "first_seen": null, "last_seen": null},
+                "data_loss": {"status": "unknown", "details": ""},
+                "checks": [],
+                "fix": {
+                    "ladder_level": level,
+                    "target": tgt,
+                    "intent": intent,
+                    "verification": []
+                },
+                "limitations": []
+            })
+        };
+
+        // Schema-invalid diagnosis must be rejected.
+        std::fs::write(
+            dir.path().join("diagnosis.json"),
+            r#"{"summary":"bad","fix":{"ladder_level":"file_patch","target":"/tmp/x","intent":"x"}}"#,
         )
         .unwrap();
-        assert!(!called);
+        let mut out = Vec::new();
+        assert!(
+            confirm_auto_fix_plan_with(
+                7,
+                Some("demo"),
+                dir.path(),
+                true,
+                |_| true,
+                |_| Some("demo".into()),
+                &mut io::Cursor::new(b"y\n"),
+                &mut out,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(String::from_utf8_lossy(&out).contains("failed validation"));
+
+        // Inconclusive diagnosis must be rejected even if fix.target is populated.
+        std::fs::write(
+            dir.path().join("diagnosis.json"),
+            make_diag(
+                "inconclusive",
+                "file_patch",
+                &target.to_string_lossy(),
+                "Guess",
+                "Unsure",
+            )
+            .to_string(),
+        )
+        .unwrap();
+        out.clear();
+        assert!(
+            confirm_auto_fix_plan_with(
+                7,
+                Some("demo"),
+                dir.path(),
+                true,
+                |_| true,
+                |_| Some("demo".into()),
+                &mut io::Cursor::new(b"y\n"),
+                &mut out,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(String::from_utf8_lossy(&out).contains("must be `diagnosed`"));
+
+        // Override proposals must NOT invoke file patching.
+        std::fs::write(
+            dir.path().join("diagnosis.json"),
+            make_diag(
+                "diagnosed",
+                "override",
+                "demo-app",
+                "Pass --disable-gpu",
+                "GPU crash on Wayland",
+            )
+            .to_string(),
+        )
+        .unwrap();
+        out.clear();
+        assert!(
+            confirm_auto_fix_plan_with(
+                7,
+                Some("demo"),
+                dir.path(),
+                true,
+                |_| false,
+                |_| None,
+                &mut io::Cursor::new(b"y\n"),
+                &mut out,
+            )
+            .unwrap()
+            .is_none()
+        );
         assert!(String::from_utf8_lossy(&out).contains("mend patch override"));
 
-        // File patch requires interactive confirmation and respects "n".
-        let file_diag = serde_json::json!({
-            "summary": "Null dereference in handler",
-            "fix": {
-                "ladder_level": "file_patch",
-                "target": target.to_string_lossy(),
-                "intent": "Guard against null config"
-            }
-        });
-        std::fs::write(dir.path().join("diagnosis.json"), file_diag.to_string()).unwrap();
-
-        // Non-interactive must refuse without calling apply_patch.
-        out.clear();
-        run_auto_fix_followup_with(
-            7,
-            dir.path(),
-            false,
-            &mut io::Cursor::new(b"y\n"),
-            &mut out,
-            |_, _| {
-                called = true;
-                Ok(())
-            },
+        // Valid diagnosed file_patch with ANSI escape sequences in summary/intent.
+        std::fs::write(
+            dir.path().join("diagnosis.json"),
+            make_diag(
+                "diagnosed",
+                "file_patch",
+                &target.to_string_lossy(),
+                "Guard\x1b[31m against\r null config",
+                "Null\x1b[2K deref",
+            )
+            .to_string(),
         )
         .unwrap();
-        assert!(!called);
-        assert!(String::from_utf8_lossy(&out).contains("interactive confirmation"));
+
+        // Non-interactive must refuse.
+        out.clear();
+        assert!(
+            confirm_auto_fix_plan_with(
+                7,
+                Some("demo"),
+                dir.path(),
+                false,
+                |_| true,
+                |_| None,
+                &mut io::Cursor::new(b"y\n"),
+                &mut out,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("interactive confirmation"));
+        assert!(rendered.contains("user-writable"));
+        assert!(rendered.contains("differs from crashed package"));
+        assert!(!rendered.contains('\x1b'));
 
         // Interactive "n" skips applying.
         out.clear();
-        run_auto_fix_followup_with(
-            7,
-            dir.path(),
-            true,
-            &mut io::Cursor::new(b"n\n"),
-            &mut out,
-            |_, _| {
-                called = true;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(!called);
+        assert!(
+            confirm_auto_fix_plan_with(
+                7,
+                Some("demo"),
+                dir.path(),
+                true,
+                |_| true,
+                |_| Some("demo".into()),
+                &mut io::Cursor::new(b"n\n"),
+                &mut out,
+            )
+            .unwrap()
+            .is_none()
+        );
 
-        // Interactive "y" proceeds with resolved canonical target.
+        // Interactive "y" returns sanitized intent and canonical target.
         out.clear();
-        let mut captured_target = None;
-        run_auto_fix_followup_with(
+        let approved = confirm_auto_fix_plan_with(
             7,
+            Some("demo"),
             dir.path(),
             true,
+            |_| false,
+            |_| Some("demo".into()),
             &mut io::Cursor::new(b"y\n"),
             &mut out,
-            |path, intent| {
-                captured_target = Some((path.to_path_buf(), intent.to_owned()));
-                Ok(())
-            },
         )
         .unwrap();
         assert_eq!(
-            captured_target,
-            Some((
-                std::fs::canonicalize(&target).unwrap(),
-                "Guard against null config".to_owned()
-            ))
+            approved,
+            Some((target, "Guard against null config".to_owned(), true))
         );
     }
 }

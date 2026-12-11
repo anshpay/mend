@@ -21,40 +21,64 @@ pub(super) fn commit(message: &str) -> Result<()> {
     commit_in(&paths::patches_dir(), message)
 }
 
+fn isolated_store_git(repo: &std::path::Path, safe: &str) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            safe,
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .current_dir(repo);
+    cmd
+}
+
 fn commit_in(repo: &std::path::Path, message: &str) -> Result<()> {
     std::fs::create_dir_all(repo)?;
-    let safe = format!("safe.directory={}", repo.display());
-    if !repo.join(".git").exists() {
-        let status = Command::new("git")
-            .args([
-                "-c",
-                &safe,
-                "-c",
-                "core.hooksPath=/dev/null",
-                "init",
-                "--quiet",
-            ])
-            .current_dir(repo)
+    let canonical = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let safe = format!("safe.directory={}", canonical.display());
+    if !canonical.join(".git").exists() {
+        let status = isolated_store_git(&canonical, &safe)
+            .args(["init", "--quiet"])
             .status()?;
         ensure!(status.success(), "git init failed");
     }
-    let status = Command::new("git")
-        .args(["-c", &safe, "add", "--all"])
-        .current_dir(repo)
+    let status = isolated_store_git(&canonical, &safe)
+        .args(["add", "--all"])
         .status()?;
     ensure!(status.success(), "git add failed");
-    let status = Command::new("git")
-        .args(["-c", &safe, "status", "--porcelain"])
-        .current_dir(repo)
+    let status = isolated_store_git(&canonical, &safe)
+        .args(["status", "--porcelain"])
         .output()?;
     ensure!(status.status.success(), "git status failed");
     if status.stdout.is_empty() {
         return Ok(());
     }
+    // Read user identity without repo-override env vars so ~/.gitconfig name/email
+    // are still honored, while the actual commit stays isolated from global hooks/ignores/gpgsign.
     let config = |key: &str| {
         Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(["-c", &safe, "config", "--get", key])
-            .current_dir(repo)
+            .current_dir(&canonical)
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -63,10 +87,8 @@ fn commit_in(repo: &std::path::Path, message: &str) -> Result<()> {
     };
     let name = config("user.name").unwrap_or_else(|| "mend".into());
     let email = config("user.email").unwrap_or_else(|| "mend@localhost".into());
-    let status = Command::new("git")
+    let status = isolated_store_git(&canonical, &safe)
         .args([
-            "-c",
-            &safe,
             "-c",
             &format!("user.name={name}"),
             "-c",
@@ -75,15 +97,12 @@ fn commit_in(repo: &std::path::Path, message: &str) -> Result<()> {
             "commit.gpgsign=false",
             "-c",
             "tag.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
             "commit",
             "--no-verify",
             "--quiet",
             "-m",
             message,
         ])
-        .current_dir(repo)
         .status()?;
     ensure!(status.success(), "git commit failed (no changes?)");
     Ok(())
@@ -139,6 +158,22 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&log.stdout).trim(),
             "record test patch"
+        );
+
+        // Also verify commits through a symlinked repo path succeed (canonicalized safe.directory).
+        let link_repo = dir.path().join("patches-link");
+        std::os::unix::fs::symlink(&repo, &link_repo).unwrap();
+        std::fs::write(link_repo.join("second.txt"), "via symlink\n").unwrap();
+        commit_in(&link_repo, "record symlinked patch").unwrap();
+        let log = Command::new("git")
+            .args(["log", "-1", "--format=%s"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(log.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout).trim(),
+            "record symlinked patch"
         );
     }
 }

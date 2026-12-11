@@ -7,8 +7,9 @@ pkgdesc="A patch layer for your whole computer"
 arch=('x86_64' 'aarch64')
 url="https://github.com/anshpay/mend-v2"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'git' 'systemd-libs')
+depends=('diffutils' 'gcc-libs' 'glibc' 'git' 'systemd-libs')
 makedepends=('cargo')
+options=('!lto')
 optdepends=(
     'gdb: symbolize native core dumps'
     'polkit: interactive privilege escalation via pkexec for system patches'
@@ -56,4 +57,8 @@ package() {
     target/release/mend completions bash > "$pkgdir/usr/share/bash-completion/completions/mend"
     target/release/mend completions zsh  > "$pkgdir/usr/share/zsh/site-functions/_mend"
     target/release/mend completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/mend.fish"
+    chmod 644 \
+        "$pkgdir/usr/share/bash-completion/completions/mend" \
+        "$pkgdir/usr/share/zsh/site-functions/_mend" \
+        "$pkgdir/usr/share/fish/vendor_completions.d/mend.fish"
 }

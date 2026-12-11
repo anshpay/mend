@@ -107,13 +107,29 @@ pub fn dispatch(cmd: PatchCommand) -> Result<i32> {
 /// so `git apply` always operates relative to `stage` rather than silently
 /// skipping hunks outside an ancestor worktree prefix.
 pub(super) fn git_apply_command(stage: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+    let mut cmd = if unsafe { libc::geteuid() } == 0 {
+        let git_bin = if Path::new("/usr/bin/git").is_file() {
+            "/usr/bin/git"
+        } else {
+            "git"
+        };
+        let mut c = Command::new(git_bin);
+        c.env_clear().env("PATH", "/usr/bin:/bin");
+        c
+    } else {
+        let mut c = Command::new("git");
+        c.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG");
+        c
+    };
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
     let mut ceilings = Vec::new();
     if let Ok(canon) = fs::canonicalize(stage)

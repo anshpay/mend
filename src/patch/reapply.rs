@@ -280,7 +280,14 @@ where
             }
             let diff = store::patch_dir(id).join("diff");
             let check = git_apply_command(&temp)
-                .args(["apply", "--check", "--unidiff-zero", "-p1"])
+                .args([
+                    "apply",
+                    "--check",
+                    "--unidiff-zero",
+                    "--whitespace=nowarn",
+                    "-p1",
+                    "--",
+                ])
                 .arg(&diff)
                 .stderr(std::process::Stdio::null())
                 .status()?;
@@ -334,7 +341,14 @@ where
     let diff = store::patch_dir(id).join("diff");
     // The per-patch summary reports the outcome; git's own errors are noise.
     let check = git_apply_command(&temp)
-        .args(["apply", "--check", "--unidiff-zero", "-p1"])
+        .args([
+            "apply",
+            "--check",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-p1",
+            "--",
+        ])
         .arg(&diff)
         .stderr(std::process::Stdio::null())
         .status()?;
@@ -377,7 +391,13 @@ where
         return Ok(ReapplyOutcome::WouldApply);
     }
     let status = git_apply_command(&temp)
-        .args(["apply", "--unidiff-zero", "-p1"])
+        .args([
+            "apply",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-p1",
+            "--",
+        ])
         .arg(&diff)
         .status()?;
     ensure!(status.success(), "staged patch apply failed");

@@ -517,7 +517,14 @@ pub(crate) fn edit_patch(id: &str, agent: Option<&str>, manual: bool) -> Result<
             }
         }
         let reverse = git_apply_command(&reconstruct_dir)
-            .args(["apply", "-R", "--unidiff-zero", "-p1"])
+            .args([
+                "apply",
+                "-R",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-p1",
+                "--",
+            ])
             .arg(&existing_diff)
             .output()
             .context("reverse-apply existing diff to reconstruct original")?;
@@ -599,7 +606,13 @@ pub(crate) fn edit_patch(id: &str, agent: Option<&str>, manual: bool) -> Result<
             existing_diff.display()
         );
         let replay = git_apply_command(&edited_dir)
-            .args(["apply", "--unidiff-zero", "-p1"])
+            .args([
+                "apply",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-p1",
+                "--",
+            ])
             .arg(&existing_diff)
             .output()
             .context("replay existing diff onto originals")?;
@@ -2061,7 +2074,13 @@ where
 
     let diff = store::patch_dir(id).join("diff");
     let status = git_apply_command(&mirror_root)
-        .args(["apply", "--unidiff-zero", "-p1"])
+        .args([
+            "apply",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-p1",
+            "--",
+        ])
         .arg(&diff)
         .status()
         .context("apply patch diff")?;

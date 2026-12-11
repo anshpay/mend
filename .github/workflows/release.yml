@@ -12,11 +12,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-linux-x86_64:
-    name: Build Linux release (x86_64)
+  validate-tag:
+    name: Validate release tag
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify SemVer tag matches Cargo.toml version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          CARGO_VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          if [[ "${TAG#v}" != "${CARGO_VERSION}" ]]; then
+            echo "Tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}" >&2
+            exit 1
+          fi
+
+  build-linux-x86_64:
+    name: Build Linux release (x86_64)
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -24,10 +49,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends libsystemd-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify tests before packaging
         run: cargo test --locked
@@ -37,6 +62,7 @@ jobs:
 
       - name: Package release archive
         run: |
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
           STAGE="mend-${VERSION}-x86_64-unknown-linux-gnu"
           mkdir -p "${STAGE}/dist"
@@ -44,12 +70,14 @@ jobs:
           install -Dm644 LICENSE "${STAGE}/LICENSE"
           install -Dm644 README.md "${STAGE}/README.md"
           install -Dm644 SECURITY.md "${STAGE}/SECURITY.md"
-          cp -r dist/* "${STAGE}/dist/"
+          for file in dist/README.md dist/mend.hook dist/mend-apt.conf dist/mend-dnf.py dist/mendd.service; do
+            install -Dm644 "${file}" "${STAGE}/${file}"
+          done
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-x86_64
           path: |
@@ -58,11 +86,14 @@ jobs:
 
   build-linux-aarch64:
     name: Build Linux release (aarch64)
+    needs: validate-tag
     # GitHub-hosted ARM64 Linux runners are available on public repositories.
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -70,10 +101,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends libsystemd-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify tests before packaging
         run: cargo test --locked
@@ -83,6 +114,7 @@ jobs:
 
       - name: Package release archive
         run: |
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
           STAGE="mend-${VERSION}-aarch64-unknown-linux-gnu"
           mkdir -p "${STAGE}/dist"
@@ -90,12 +122,14 @@ jobs:
           install -Dm644 LICENSE "${STAGE}/LICENSE"
           install -Dm644 README.md "${STAGE}/README.md"
           install -Dm644 SECURITY.md "${STAGE}/SECURITY.md"
-          cp -r dist/* "${STAGE}/dist/"
+          for file in dist/README.md dist/mend.hook dist/mend-apt.conf dist/mend-dnf.py dist/mendd.service; do
+            install -Dm644 "${file}" "${STAGE}/${file}"
+          done
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-aarch64
           path: |
@@ -104,9 +138,11 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-x86_64, build-linux-aarch64]
+    needs: [validate-tag, build-linux-x86_64, build-linux-aarch64]
     if: >-
+      !cancelled() &&
       always() &&
+      needs.validate-tag.result == 'success' &&
       needs.build-linux-x86_64.result == 'success' &&
       (needs.build-linux-aarch64.result == 'success' || needs.build-linux-aarch64.result == 'skipped')
     permissions:
@@ -114,19 +150,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-artifacts
           merge-multiple: true
 
       - name: Combine checksums
         run: |
+          set -euo pipefail
           cd release-artifacts
           cat *.sha256 > SHA256SUMS.txt
           rm -f *.sha256
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |
