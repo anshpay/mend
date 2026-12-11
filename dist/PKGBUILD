@@ -1,11 +1,11 @@
 # Maintainer: mend contributors
 pkgname=mend
-_reponame=mend-v2
+_reponame=mend
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="A patch layer for your whole computer"
 arch=('x86_64' 'aarch64')
-url="https://github.com/anshpay/mend-v2"
+url="https://github.com/anshpay/mend"
 license=('MIT')
 depends=('diffutils' 'gcc-libs' 'glibc' 'git' 'systemd-libs')
 makedepends=('cargo')

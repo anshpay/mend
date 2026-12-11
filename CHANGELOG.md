@@ -39,5 +39,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Disabled GPG commit signing and global git hooks when committing internal
   patch store snapshots (`src/patch/store.rs`), and isolated `git apply` from
   enclosing git repositories via `GIT_CEILING_DIRECTORIES`.
-- Fixed `dist/PKGBUILD` source directory extraction (`mend-v2-$pkgver`) and
+- Fixed `dist/PKGBUILD` source directory extraction (`mend-$pkgver`) and
   installed `LICENSE` under `/usr/share/licenses/mend/LICENSE`.

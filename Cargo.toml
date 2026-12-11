@@ -6,8 +6,8 @@ rust-version = "1.89"
 description = "A patch layer for your whole computer"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/anshpay/mend-v2"
-homepage = "https://github.com/anshpay/mend-v2"
+repository = "https://github.com/anshpay/mend"
+homepage = "https://github.com/anshpay/mend"
 keywords = ["linux", "patch", "crash", "debugger", "ai"]
 categories = ["command-line-utilities", "development-tools::debugging"]
 
