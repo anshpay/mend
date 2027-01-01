@@ -1,6 +1,7 @@
 //! Event driven crash collection for the current user.
 
 mod crashpad;
+mod filter;
 mod gpu;
 mod journal;
 pub mod notify;
@@ -37,6 +38,8 @@ struct Config {
     coredump_notify: Option<String>,
     #[serde(default)]
     daemon_core_symbolize: bool,
+    #[serde(default)]
+    record_background_noise: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -63,12 +66,17 @@ fn consume(rx: Receiver<Event>) -> Result<()> {
         .into_iter()
         .filter(|p| !p.is_empty())
         .collect();
+    let record_background_noise = std::env::var("MEND_RECORD_BACKGROUND_NOISE")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(config.record_background_noise);
     let mut conn = crate::db::open()?;
     // Groups with a notification in flight; a crash loop must not queue more,
     // while fresh regressions arriving during an older popup are retained.
     let pending = Arc::new(Mutex::new(PendingNotifications::default()));
     let mut package_cache =
         std::collections::HashMap::<String, (i64, Option<(String, String)>)>::new();
+    let mut unit_state_cache = filter::UnitStateCache::new();
     let mut last_omarchy_check = 0i64;
     let mut omarchy_skip = false;
     let daemon_started = crate::util::now_unix();
@@ -90,15 +98,32 @@ fn consume(rx: Receiver<Event>) -> Result<()> {
         }
         let cgroup = field(&event.fields, "COREDUMP_CGROUP").unwrap_or_default();
         let user_unit = field(&event.fields, "COREDUMP_USER_UNIT").unwrap_or_default();
+        let stale = now.saturating_sub(occurred) > 24 * 60 * 60;
+        let catchup = occurred < daemon_started.saturating_sub(1);
+        let is_live = !catchup && !stale;
         let self_group = cgroup.contains("mendd.service") || cgroup.contains("mend.service");
         if self_group
-            || (event.program == "mend"
-                || event.program == "mendd"
-                || event.program == "mendd.service")
+            || event.program == "mend"
+            || event.program == "mendd"
+            || event.program == "mendd.service"
+            || ignore.iter().any(|p| glob_matches(p, &event.program))
+            || (!record_background_noise
+                && filter::classify_noise(
+                    &event,
+                    is_live,
+                    |unit| unit_state_cache.get_or_query(unit, now),
+                    |unit, kind| {
+                        let source = match kind {
+                            filter::CompanionKind::Coredump => Source::Coredump,
+                            filter::CompanionKind::Oomd => Source::Oomd,
+                        };
+                        crate::db::has_recent_companion_for_unit(&conn, unit, source, occurred, 30)
+                            .unwrap_or(false)
+                    },
+                )
+                .is_some())
         {
-            continue;
-        }
-        if ignore.iter().any(|p| glob_matches(p, &event.program)) {
+            save_cursor(&conn, &event)?;
             continue;
         }
         let exe = event.exe.as_deref().map(Path::new);
@@ -150,11 +175,7 @@ fn consume(rx: Receiver<Event>) -> Result<()> {
         });
         let (id, coarse_group) = crate::db::record_crash(&mut conn, &crash, &signature)?;
         crash.id = id;
-        if let Some(cursor) = event.journal_cursor.as_deref() {
-            crate::db::set_state(&conn, "journal_cursor", cursor)?;
-        }
-        let stale = now.saturating_sub(occurred) > 24 * 60 * 60;
-        let catchup = occurred < daemon_started.saturating_sub(1);
+        save_cursor(&conn, &event)?;
         let allow_core = config.daemon_core_symbolize;
         let group = if !stale && !during_diagnosis {
             match resolve_notification_group(&mut conn, &crash, coarse_group, allow_core, |c| {
@@ -616,12 +637,27 @@ pub(crate) fn regression_notification_text(program: &str) -> (String, String) {
     )
 }
 
+fn save_cursor(conn: &rusqlite::Connection, event: &Event) -> Result<()> {
+    if let Some(cursor) = event.journal_cursor.as_deref() {
+        crate::db::set_state(conn, "journal_cursor", cursor)?;
+    }
+    Ok(())
+}
+
 fn parse_ignore_env(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+fn parse_bool_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn notification_text(event: &Event) -> (String, String) {
@@ -702,6 +738,8 @@ const INTERESTING_FIELD_KEYS: &[&str] = &[
     "MESSAGE_ID",
     "MESSAGE",
     "MEMORY_PSI",
+    "OOM_MEMCG",
+    "OOM_USER_UNIT",
     "SUSPECTED_PROCESS",
     "_UID",
     "COREDUMP_UID",
@@ -1061,8 +1099,13 @@ mod tests {
 
     #[test]
     fn resolve_notification_group_gates_coredump_symbolization_on_consent_and_keeps_crashpad() {
-        // Config defaults daemon_core_symbolize to false and honors explicit opt-in.
+        // Config defaults daemon_core_symbolize and record_background_noise to false.
         assert!(!toml::from_str::<Config>("").unwrap().daemon_core_symbolize);
+        assert!(
+            !toml::from_str::<Config>("")
+                .unwrap()
+                .record_background_noise
+        );
         assert!(
             !toml::from_str::<Config>("daemon_core_symbolize = false\n")
                 .unwrap()
@@ -1073,6 +1116,16 @@ mod tests {
                 .unwrap()
                 .daemon_core_symbolize
         );
+        assert!(
+            toml::from_str::<Config>("record_background_noise = true\n")
+                .unwrap()
+                .record_background_noise
+        );
+        assert_eq!(parse_bool_env("1"), Some(true));
+        assert_eq!(parse_bool_env("TRUE"), Some(true));
+        assert_eq!(parse_bool_env("0"), Some(false));
+        assert_eq!(parse_bool_env("off"), Some(false));
+        assert_eq!(parse_bool_env("maybe"), None);
 
         let dir = tempfile::tempdir().unwrap();
         let mut conn = crate::db::open_at(&dir.path().join("mend.db")).unwrap();

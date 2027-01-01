@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Filtered non-actionable background noise in `mend daemon` by default
+  (`SIGQUIT`/`SIGXFSZ` coredumps, transient non-app systemd units and
+  `systemd-run` jobs, headless browser runs, detached-mount AppImage `SIGBUS`,
+  confirmed duplicate `unit` failures for recorded `core-dump`/`oom-kill`
+  companions and non-OOM `.scope` units, and confirmed transient/container
+  cgroup OOMs), with opt-in `record_background_noise = true` /
+  `MEND_RECORD_BACKGROUND_NOISE=1` to record everything.
+- Normalized AppImage FUSE mount paths (`<tmp>/.mount_<app>XXXXXX/...`) and
+  instance-suffixed desktop scope/service names in crash signatures, group
+  names, grouped filters, and recurrence counts while carrying forward
+  pre-upgrade `muted`/`resolved` group state.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

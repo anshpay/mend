@@ -92,9 +92,14 @@ watch-registration, and read errors.
 Daemon configuration is read from `config/config.toml` under the mend config
 directory. Supported keys are `dedupe_seconds` (default 60), `ignore` (list of
 substring or `*` wildcard patterns), `coredump_notify` (`auto`, `always`, or
-`never`), and `daemon_core_symbolize` (default `false`; opt-in core-dump
-symbolization for background crash grouping). `MEND_DEDUPE_SECONDS` and
-comma-separated `MEND_IGNORE` override the corresponding file settings.
+`never`), `daemon_core_symbolize` (default `false`; opt-in core-dump
+symbolization for background crash grouping), and `record_background_noise`
+(default `false`; when `false`, the daemon drops non-crash signals like
+`SIGQUIT`/`SIGXFSZ`, transient non-app units and `systemd-run` jobs, headless
+browser runs, detached-mount AppImage `SIGBUS`, duplicate `unit` failures for
+recorded `core-dump`/`oom-kill` companions and non-OOM `.scope` units, and
+confirmed transient/container cgroup OOMs). `MEND_DEDUPE_SECONDS`, comma-separated `MEND_IGNORE`, and boolean
+`MEND_RECORD_BACKGROUND_NOISE` override the corresponding file settings.
 
 ## Resource measurements
 

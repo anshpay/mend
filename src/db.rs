@@ -257,15 +257,117 @@ fn row_to_crash_group(r: &rusqlite::Row) -> rusqlite::Result<CrashGroupRow> {
     })
 }
 
+fn group_program(crash: &Crash) -> String {
+    if matches!(crash.source, Source::Unit | Source::Oomd) {
+        crate::signature::normalize_target(crash.source, &crash.program)
+    } else {
+        crash.program.clone()
+    }
+}
+
+#[derive(Default)]
+struct InheritedGroupState {
+    status: Option<String>,
+    last_notified: Option<i64>,
+    last_notified_version: Option<String>,
+    last_burst_notified: Option<i64>,
+}
+
+/// Carries forward `muted`/`resolved` status and notification timestamps from
+/// pre-upgrade raw-target groups when a normalized group is inserted for the
+/// first time, so upgrading never re-opens muted desktop unit or AppImage groups.
+fn inherited_legacy_group_state(
+    tx: &rusqlite::Transaction<'_>,
+    crash: &Crash,
+    signature: &crate::signature::Signature,
+    group_program: &str,
+) -> Result<InheritedGroupState> {
+    let normalized_unit = matches!(crash.source, Source::Unit | Source::Oomd);
+    let appimage_norm = if crash.source == Source::Coredump {
+        crash.exe.as_deref().and_then(|e| {
+            let norm = crate::signature::normalize_target(crash.source, e);
+            (norm != e).then_some(norm)
+        })
+    } else {
+        None
+    };
+    if !normalized_unit && appimage_norm.is_none() {
+        return Ok(InheritedGroupState::default());
+    }
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM crash_groups WHERE signature = ?1)",
+        [&signature.key],
+        |r| r.get(0),
+    )?;
+    if exists != 0 {
+        return Ok(InheritedGroupState::default());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT id, status, last_notified, last_notified_version, last_burst_notified, program, summary
+         FROM crash_groups
+         WHERE source = ?1 AND status != 'open'
+         ORDER BY CASE status WHEN 'muted' THEN 0 ELSE 1 END, last_seen DESC, id DESC",
+    )?;
+    let mut rows = stmt.query(params![crash.source])?;
+    while let Some(row) = rows.next()? {
+        let legacy_id: i64 = row.get(0)?;
+        let status: String = row.get(1)?;
+        let program: String = row.get(5)?;
+        let summary: String = row.get(6)?;
+        let matches_legacy = if normalized_unit {
+            crate::signature::normalize_target(crash.source, &program) == group_program
+        } else if let Some(target_norm) = appimage_norm.as_deref()
+            && program == crash.program
+            && summary == signature.summary
+        {
+            // Compare normalized executable paths from the legacy group's crashes
+            // so two different AppImages sharing a basename never inherit each other's mute.
+            let mut exe_stmt = tx.prepare(
+                "SELECT DISTINCT exe FROM crashes WHERE group_id = ?1 AND exe IS NOT NULL",
+            )?;
+            let mut exe_rows = exe_stmt.query([legacy_id])?;
+            let mut matched = false;
+            while let Some(exe_row) = exe_rows.next()? {
+                let legacy_exe: String = exe_row.get(0)?;
+                if crate::signature::normalize_target(crash.source, &legacy_exe) == target_norm {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        } else {
+            false
+        };
+        if matches_legacy {
+            return Ok(InheritedGroupState {
+                status: Some(status),
+                last_notified: row.get(2)?,
+                last_notified_version: row.get(3)?,
+                last_burst_notified: row.get(4)?,
+            });
+        }
+    }
+    Ok(InheritedGroupState::default())
+}
+
 pub fn record_crash(
     conn: &mut Connection,
     crash: &Crash,
     signature: &crate::signature::Signature,
 ) -> Result<(i64, CrashGroup)> {
-    let tx = conn.transaction()?;
+    let group_program = group_program(crash);
+    // Use IMMEDIATE so a read-then-write (legacy status carry-forward) acquires
+    // the write lock up front and honors busy_timeout instead of failing with
+    // SQLITE_BUSY_SNAPSHOT under concurrent writers.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let inherited = inherited_legacy_group_state(&tx, crash, signature, &group_program)?;
+    let initial_status = inherited.status.as_deref().unwrap_or("open");
     tx.execute(
-        "INSERT INTO crash_groups (signature, summary, quality, source, program, first_seen, last_seen, count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1)
+        "INSERT INTO crash_groups (
+             signature, summary, quality, source, program, first_seen, last_seen, count,
+             last_notified, last_notified_version, last_burst_notified, status
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1, ?7, ?8, ?9, ?10)
          ON CONFLICT(signature) DO UPDATE SET
              first_seen = MIN(first_seen, excluded.first_seen),
              last_seen = MAX(last_seen, excluded.last_seen),
@@ -275,8 +377,12 @@ pub fn record_crash(
             signature.summary,
             format!("{:?}", signature.quality),
             crash.source,
-            crash.program,
-            crash.time
+            group_program,
+            crash.time,
+            inherited.last_notified,
+            inherited.last_notified_version,
+            inherited.last_burst_notified,
+            initial_status,
         ],
     )?;
     let mut group = tx.query_row(
@@ -367,6 +473,7 @@ pub fn regroup_crash(
     crash: &Crash,
     signature: &crate::signature::Signature,
 ) -> Result<i64> {
+    let group_program = group_program(crash);
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO crash_groups (signature, summary, quality, source, program, first_seen, last_seen, count)
@@ -377,7 +484,7 @@ pub fn regroup_crash(
             signature.summary,
             format!("{:?}", signature.quality),
             crash.source,
-            crash.program,
+            group_program,
             crash.time
         ],
     )?;
@@ -427,19 +534,77 @@ pub fn list_groups(
     program_filter: Option<&str>,
     source_filter: Option<Source>,
 ) -> Result<Vec<CrashGroupRow>> {
+    let normalized_unit_filter =
+        program_filter.map(|p| crate::signature::normalize_target(Source::Unit, p));
     let mut stmt = conn.prepare(&format!(
         "SELECT {CRASH_GROUP_COLS} FROM crash_groups
          WHERE CASE WHEN ?1 IS NULL THEN count > 0 ELSE status = ?1 END
-           AND (?2 IS NULL OR program = ?2)
+           AND (?2 IS NULL OR program = ?2 OR (source IN ('unit', 'oomd') AND program = ?5))
            AND (?3 IS NULL OR source = ?3)
          ORDER BY last_seen DESC, id DESC
          LIMIT ?4"
     ))?;
     let rows = stmt.query_map(
-        params![status_filter, program_filter, source_filter, limit],
+        params![
+            status_filter,
+            program_filter,
+            source_filter,
+            limit,
+            normalized_unit_filter
+        ],
         row_to_crash_group,
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Checks whether a companion `oomd` or `coredump` event for `unit` was already
+/// recorded within `[occurred - window, occurred + 5]` seconds, so duplicate
+/// `Source::Unit` failures (`oom-kill` / `core-dump`) are only suppressed when
+/// the primary event was actually captured.
+pub fn has_recent_companion_for_unit(
+    conn: &Connection,
+    unit: &str,
+    companion_source: Source,
+    occurred: i64,
+    window_secs: i64,
+) -> Result<bool> {
+    let since = occurred.saturating_sub(window_secs);
+    let until = occurred.saturating_add(5);
+    match companion_source {
+        Source::Oomd => {
+            // Require the exact raw unit name so an oomd kill of one app
+            // instance cannot suppress a separate instance's `oom-kill`.
+            let found: i64 = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM crashes
+                    WHERE source = 'oomd' AND program = ?1 AND time BETWEEN ?2 AND ?3
+                )",
+                params![unit, since, until],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        }
+        Source::Coredump => {
+            let mut stmt = conn.prepare(
+                "SELECT details FROM crashes
+                 WHERE source = 'coredump' AND time BETWEEN ?1 AND ?2 AND details IS NOT NULL",
+            )?;
+            let mut rows = stmt.query(params![since, until])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && val
+                        .get("COREDUMP_USER_UNIT")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|u| u == unit)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
 pub fn get_group(conn: &Connection, id: i64) -> Result<Option<CrashGroupRow>> {
@@ -1179,6 +1344,58 @@ pub fn crash_recurrence(
     conn: &Connection,
     crash: &Crash,
 ) -> Result<(u64, Option<i64>, Option<i64>)> {
+    if let Some(exe) = crash.exe.as_deref() {
+        let normalized = crate::signature::normalize_target(crash.source, exe);
+        if normalized != exe {
+            let mut stmt = conn.prepare(
+                "SELECT time, exe, program FROM crashes
+                 WHERE (exe IS NOT NULL AND (exe = ?1 OR instr(exe, '/.mount_') > 0))
+                    OR (exe IS NULL AND program = ?2)",
+            )?;
+            let mut rows = stmt.query(params![exe, crash.program])?;
+            let (mut count, mut first, mut last) = (0u64, None::<i64>, None::<i64>);
+            while let Some(row) = rows.next()? {
+                let time: i64 = row.get(0)?;
+                let row_exe: Option<String> = row.get(1)?;
+                let row_prog: String = row.get(2)?;
+                let matched = match row_exe.as_deref() {
+                    Some(e) => {
+                        e == exe
+                            || crate::signature::normalize_target(crash.source, e) == normalized
+                    }
+                    None => row_prog == crash.program,
+                };
+                if matched {
+                    count += 1;
+                    first = Some(first.map_or(time, |f| f.min(time)));
+                    last = Some(last.map_or(time, |l| l.max(time)));
+                }
+            }
+            return Ok((count, first, last));
+        }
+    } else if matches!(crash.source, Source::Unit | Source::Oomd) {
+        let normalized = crate::signature::normalize_target(crash.source, &crash.program);
+        let mut stmt = conn.prepare(
+            "SELECT time, source, program FROM crashes
+             WHERE exe IS NULL AND (program = ?1 OR source = ?2)",
+        )?;
+        let mut rows = stmt.query(params![crash.program, crash.source])?;
+        let (mut count, mut first, mut last) = (0u64, None::<i64>, None::<i64>);
+        while let Some(row) = rows.next()? {
+            let time: i64 = row.get(0)?;
+            let row_source: Source = row.get(1)?;
+            let row_prog: String = row.get(2)?;
+            if row_prog == crash.program
+                || (row_source == crash.source
+                    && crate::signature::normalize_target(crash.source, &row_prog) == normalized)
+            {
+                count += 1;
+                first = Some(first.map_or(time, |f| f.min(time)));
+                last = Some(last.map_or(time, |l| l.max(time)));
+            }
+        }
+        return Ok((count, first, last));
+    }
     let mut stmt = conn.prepare(
         "SELECT COUNT(*), MIN(time), MAX(time) FROM crashes
          WHERE (exe IS NOT NULL AND exe = ?1) OR (exe IS NULL AND program = ?2)",
@@ -1723,6 +1940,286 @@ mod tests {
 
         // get_group returns None for missing IDs.
         assert!(get_group(&conn, 99999).unwrap().is_none());
+    }
+
+    #[test]
+    fn normalized_scopes_and_appimages_match_groups_recurrence_and_companions() {
+        use crate::signature::{Input, compute};
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_at(&dir.path().join("t.db")).unwrap();
+
+        let oom1 = Crash {
+            time: 100,
+            source: Source::Oomd,
+            program: "app-org.chromium.Chromium-111.scope".into(),
+            signal: Some("oomd".into()),
+            ..Default::default()
+        };
+        let oom2 = Crash {
+            time: 200,
+            program: "app-org.chromium.Chromium-222.scope".into(),
+            ..oom1.clone()
+        };
+        let sig1 = compute(&Input {
+            source: oom1.source,
+            target: &oom1.program,
+            reason: oom1.signal.as_deref(),
+            frames: &[],
+        });
+        let sig2 = compute(&Input {
+            source: oom2.source,
+            target: &oom2.program,
+            reason: oom2.signal.as_deref(),
+            frames: &[],
+        });
+        let (_, g1) = record_crash(&mut conn, &oom1, &sig1).unwrap();
+        let (_, g2) = record_crash(&mut conn, &oom2, &sig2).unwrap();
+        assert_eq!(g1.id, g2.id);
+
+        // Both normalized and raw PID-suffixed filters find the collapsed group.
+        assert_eq!(
+            list_groups(
+                &conn,
+                10,
+                None,
+                Some("app-org.chromium.Chromium.scope"),
+                None
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            list_groups(
+                &conn,
+                10,
+                None,
+                Some("app-org.chromium.Chromium-222.scope"),
+                None
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            crash_recurrence(&conn, &oom2).unwrap(),
+            (2, Some(100), Some(200))
+        );
+
+        // Companion lookup requires exact raw unit identity within the window.
+        assert!(
+            has_recent_companion_for_unit(
+                &conn,
+                "app-org.chromium.Chromium-222.scope",
+                Source::Oomd,
+                202,
+                30,
+            )
+            .unwrap()
+        );
+        assert!(
+            !has_recent_companion_for_unit(
+                &conn,
+                "app-org.chromium.Chromium-333.scope",
+                Source::Oomd,
+                202,
+                30,
+            )
+            .unwrap()
+        );
+        assert!(
+            !has_recent_companion_for_unit(
+                &conn,
+                "app-org.chromium.Chromium-222.scope",
+                Source::Oomd,
+                500,
+                30,
+            )
+            .unwrap()
+        );
+
+        let core = Crash {
+            time: 300,
+            source: Source::Coredump,
+            program: "t3code".into(),
+            exe: Some("/tmp/.mount_T3-CodEFPELk/t3code".into()),
+            signal: Some("SIGSEGV".into()),
+            details: Some(r#"{"COREDUMP_USER_UNIT":"gnome-keyring-daemon.service"}"#.into()),
+            ..Default::default()
+        };
+        let core2 = Crash {
+            time: 350,
+            exe: Some("/tmp/.mount_T3-CodcHBach/t3code".into()),
+            ..core.clone()
+        };
+        let cs1 = compute(&Input {
+            source: core.source,
+            target: core.exe.as_deref().unwrap(),
+            reason: core.signal.as_deref(),
+            frames: &[],
+        });
+        let cs2 = compute(&Input {
+            source: core2.source,
+            target: core2.exe.as_deref().unwrap(),
+            reason: core2.signal.as_deref(),
+            frames: &[],
+        });
+        record_crash(&mut conn, &core, &cs1).unwrap();
+        record_crash(&mut conn, &core2, &cs2).unwrap();
+        assert_eq!(
+            crash_recurrence(&conn, &core2).unwrap(),
+            (2, Some(300), Some(350))
+        );
+        assert!(
+            has_recent_companion_for_unit(
+                &conn,
+                "gnome-keyring-daemon.service",
+                Source::Coredump,
+                301,
+                30,
+            )
+            .unwrap()
+        );
+        assert!(
+            !has_recent_companion_for_unit(&conn, "other.service", Source::Coredump, 301, 30,)
+                .unwrap()
+        );
+
+        // AppImage recurrence preserves exact matches (different program or NULL exe with same program).
+        let core_alias = Crash {
+            time: 360,
+            program: "t3code-renamed".into(),
+            ..core2.clone()
+        };
+        let core_no_exe = Crash {
+            time: 370,
+            source: Source::Crashpad,
+            program: "t3code".into(),
+            exe: None,
+            ..Default::default()
+        };
+        let cs_alias = compute(&Input {
+            source: core_alias.source,
+            target: core_alias.exe.as_deref().unwrap(),
+            reason: core_alias.signal.as_deref(),
+            frames: &[],
+        });
+        let cs_no_exe = compute(&Input {
+            source: core_no_exe.source,
+            target: &core_no_exe.program,
+            reason: None,
+            frames: &[],
+        });
+        record_crash(&mut conn, &core_alias, &cs_alias).unwrap();
+        record_crash(&mut conn, &core_no_exe, &cs_no_exe).unwrap();
+        assert_eq!(
+            crash_recurrence(&conn, &core2).unwrap(),
+            (4, Some(300), Some(370))
+        );
+
+        // Already-normalized unit name matches equivalent instance-suffixed crashes too.
+        let unit_norm = Crash {
+            time: 400,
+            source: Source::Unit,
+            program: "app-firefox.service".into(),
+            ..Default::default()
+        };
+        let unit_inst = Crash {
+            time: 450,
+            program: "app-firefox@1a2b3c4d.service".into(),
+            ..unit_norm.clone()
+        };
+        let us1 = compute(&Input {
+            source: unit_norm.source,
+            target: &unit_norm.program,
+            reason: None,
+            frames: &[],
+        });
+        let us2 = compute(&Input {
+            source: unit_inst.source,
+            target: &unit_inst.program,
+            reason: None,
+            frames: &[],
+        });
+        record_crash(&mut conn, &unit_norm, &us1).unwrap();
+        record_crash(&mut conn, &unit_inst, &us2).unwrap();
+        assert_eq!(
+            crash_recurrence(&conn, &unit_norm).unwrap(),
+            (2, Some(400), Some(450))
+        );
+        assert_eq!(
+            crash_recurrence(&conn, &unit_inst).unwrap(),
+            (2, Some(400), Some(450))
+        );
+
+        // Pre-upgrade muted unit group carries its muted status forward to the normalized key.
+        conn.execute(
+            "INSERT INTO crash_groups (signature, summary, quality, source, program, first_seen, last_seen, count, last_notified, status)
+             VALUES ('legacy-raw-key', '- in app-legacy@1a2b3c4d.service', 'Coarse', 'unit', 'app-legacy@1a2b3c4d.service', 10, 10, 1, 10, 'muted')",
+            [],
+        )
+        .unwrap();
+        let upgraded = Crash {
+            time: 500,
+            source: Source::Unit,
+            program: "app-legacy@1a2b3c4d.service".into(),
+            ..Default::default()
+        };
+        let upgraded_sig = compute(&Input {
+            source: upgraded.source,
+            target: &upgraded.program,
+            reason: None,
+            frames: &[],
+        });
+        let (_, upgraded_group) = record_crash(&mut conn, &upgraded, &upgraded_sig).unwrap();
+        assert_eq!(upgraded_group.status, "muted");
+        assert_eq!(upgraded_group.last_notified, Some(10));
+
+        // Legacy AppImage mute only carries forward to the same AppImage prefix,
+        // not a different AppImage sharing the same inner binary basename.
+        conn.execute(
+            "INSERT INTO crash_groups (signature, summary, quality, source, program, first_seen, last_seen, count, last_notified, status)
+             VALUES ('legacy-foo-appimage', 'SIGSEGV in runner', 'Coarse', 'coredump', 'runner', 20, 20, 1, 20, 'muted')",
+            [],
+        )
+        .unwrap();
+        let legacy_foo_gid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO crashes (time, source, program, exe, signal, group_id)
+             VALUES (20, 'coredump', 'runner', '/tmp/.mount_FooApp123456/runner', 'SIGSEGV', ?1)",
+            [legacy_foo_gid],
+        )
+        .unwrap();
+        let foo_next = Crash {
+            time: 600,
+            source: Source::Coredump,
+            program: "runner".into(),
+            exe: Some("/tmp/.mount_FooApp999999/runner".into()),
+            signal: Some("SIGSEGV".into()),
+            ..Default::default()
+        };
+        let foo_sig = compute(&Input {
+            source: foo_next.source,
+            target: foo_next.exe.as_deref().unwrap(),
+            reason: foo_next.signal.as_deref(),
+            frames: &[],
+        });
+        let (_, foo_group) = record_crash(&mut conn, &foo_next, &foo_sig).unwrap();
+        assert_eq!(foo_group.status, "muted");
+
+        let bar_app = Crash {
+            time: 610,
+            exe: Some("/tmp/.mount_BarApp123456/runner".into()),
+            ..foo_next
+        };
+        let bar_sig = compute(&Input {
+            source: bar_app.source,
+            target: bar_app.exe.as_deref().unwrap(),
+            reason: bar_app.signal.as_deref(),
+            frames: &[],
+        });
+        let (_, bar_group) = record_crash(&mut conn, &bar_app, &bar_sig).unwrap();
+        assert_eq!(bar_group.status, "open");
     }
 
     #[test]

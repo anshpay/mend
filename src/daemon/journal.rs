@@ -3,6 +3,7 @@
 #[cfg(feature = "systemd")]
 use anyhow::Result;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 #[cfg(feature = "systemd")]
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
@@ -150,7 +151,135 @@ fn spawn_journalctl_fallback(tx: Sender<Event>) {
         .spawn(move || follow_journalctl(&tx, JournalKind::Combined));
 }
 
-#[cfg(feature = "systemd")]
+const MAX_TRACKED_OOM_MEMCG: usize = 64;
+/// Maximum delta between kernel `oom-kill:` summary and its `Killed process`
+/// line (normally a few microseconds apart). Entries older than this expire so
+/// skipped kills (e.g. already-exiting tasks) cannot poison a reused PID.
+const OOM_MEMCG_MAX_AGE_USEC: u64 = 5_000_000;
+
+struct TrackedOomMemcg {
+    task: String,
+    memcg: String,
+    timestamp_usec: Option<u64>,
+}
+
+/// Tracks `task_memcg` paths from kernel `oom-kill:` summary lines so the
+/// immediately-following `Memory cgroup out of memory: Killed process <pid>`
+/// event carries its victim cgroup and user unit without emitting a duplicate.
+#[derive(Default)]
+struct OomMemcgTracker {
+    by_pid: HashMap<i64, TrackedOomMemcg>,
+}
+
+impl OomMemcgTracker {
+    fn prune(&mut self, now_usec: Option<u64>) {
+        let Some(now) = now_usec else {
+            return;
+        };
+        self.by_pid.retain(|_, entry| {
+            entry
+                .timestamp_usec
+                .is_none_or(|ts| now.abs_diff(ts) <= OOM_MEMCG_MAX_AGE_USEC)
+        });
+    }
+
+    fn observe_message(&mut self, message: &str, timestamp_usec: Option<u64>) {
+        let Some((pid, task, memcg)) = parse_oom_kill_memcg(message) else {
+            return;
+        };
+        self.prune(timestamp_usec);
+        if self.by_pid.len() >= MAX_TRACKED_OOM_MEMCG {
+            self.by_pid.clear();
+        }
+        self.by_pid.insert(
+            pid,
+            TrackedOomMemcg {
+                task,
+                memcg,
+                timestamp_usec,
+            },
+        );
+    }
+
+    fn attach(&mut self, event: &mut Event) {
+        if event.source != Source::Oom {
+            return;
+        }
+        let event_ts = field(&event.fields, "__REALTIME_TIMESTAMP").and_then(|s| s.parse().ok());
+        self.prune(event_ts);
+        let Some(pid) = event.pid else {
+            return;
+        };
+        let Some(entry) = self.by_pid.remove(&pid) else {
+            return;
+        };
+        if entry.task != event.program {
+            return;
+        }
+        if let (Some(e_ts), Some(t_ts)) = (event_ts, entry.timestamp_usec)
+            && e_ts.abs_diff(t_ts) > OOM_MEMCG_MAX_AGE_USEC
+        {
+            return;
+        }
+        if let Some(unit) = extract_user_unit_from_memcg(&entry.memcg) {
+            event
+                .fields
+                .insert("OOM_USER_UNIT".into(), Value::String(unit.to_owned()));
+        }
+        event
+            .fields
+            .insert("OOM_MEMCG".into(), Value::String(entry.memcg));
+    }
+}
+
+fn parse_oom_kill_memcg(message: &str) -> Option<(i64, String, String)> {
+    let tail = message.split_once("oom-kill:")?.1;
+    // Linux formats `oom-kill:...,task_memcg=<path>,task=<comm>,pid=<pid>,uid=<uid>`,
+    // and `<comm>` may contain commas or spaces. Anchor on `,pid=` from the right
+    // and `,task=` before it so the full raw task name is preserved verbatim.
+    let (before_pid, pid_and_rest) = tail.rsplit_once(",pid=")?;
+    let pid: i64 = pid_and_rest
+        .split([',', ' ', '\t', '\r', '\n'])
+        .next()?
+        .parse()
+        .ok()?;
+    let (before_task, raw_task) = before_pid
+        .split_once(",task=")
+        .or_else(|| before_pid.strip_prefix("task=").map(|t| ("", t)))?;
+    if raw_task.is_empty() {
+        return None;
+    }
+    let mut task_memcg = None;
+    let mut oom_memcg = None;
+    for part in before_task.split(',') {
+        let token = part.trim();
+        if let Some(v) = token.strip_prefix("task_memcg=") {
+            let path = v.split_whitespace().next()?;
+            if path.starts_with('/') {
+                task_memcg = Some(path.to_owned());
+            }
+        } else if let Some(v) = token.strip_prefix("oom_memcg=") {
+            let path = v.split_whitespace().next()?;
+            if path.starts_with('/') {
+                oom_memcg = Some(path.to_owned());
+            }
+        }
+    }
+    Some((pid, raw_task.to_owned(), task_memcg.or(oom_memcg)?))
+}
+
+fn extract_user_unit_from_memcg(memcg: &str) -> Option<&str> {
+    let idx = memcg.find("/user@")?;
+    let after_user = &memcg[idx + "/user@".len()..];
+    let (uid_svc, rest) = after_user.split_once('/')?;
+    let uid = uid_svc.strip_suffix(".service")?;
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.rsplit('/')
+        .find(|seg| seg.ends_with(".scope") || seg.ends_with(".service"))
+}
+
 fn is_known_message_id(id: Option<&str>) -> bool {
     matches!(id, Some(COREDUMP_ID | OOMD_ID | UNIT_FAILURE_ID))
 }
@@ -205,6 +334,7 @@ fn follow_sd_journal(tx: &Sender<Event>) -> std::result::Result<(), SdJournalErr
     let saved_cursor =
         crate::db::get_state(&conn, "journal_cursor").map_err(SdJournalError::Runtime)?;
     seek_resume_position(guard.0, saved_cursor.as_deref());
+    let mut oom_memcg = OomMemcgTracker::default();
     loop {
         // Drain first so entries written while the daemon was down are read
         // immediately after resuming, not on the next unrelated journal write.
@@ -234,6 +364,13 @@ fn follow_sd_journal(tx: &Sender<Event>) -> std::result::Result<(), SdJournalErr
                 let Some(msg) = read_field(guard.0, c"MESSAGE") else {
                     continue;
                 };
+                if msg.contains("oom-kill:") {
+                    let mut usec = 0;
+                    // SAFETY: `guard.0` points at the current entry; `usec` is a valid out pointer.
+                    let ts = (unsafe { sd_journal_get_realtime_usec(guard.0, &mut usec) } >= 0)
+                        .then_some(usec);
+                    oom_memcg.observe_message(&msg, ts);
+                }
                 if !is_interesting_kernel_message(&msg) {
                     continue;
                 }
@@ -256,10 +393,11 @@ fn follow_sd_journal(tx: &Sender<Event>) -> std::result::Result<(), SdJournalErr
                     Value::String(usec.to_string()),
                 );
             }
-            if let Some(event) = parse_fields(fields, JournalKind::Combined)
-                && tx.send(event).is_err()
-            {
-                return Ok(());
+            if let Some(mut event) = parse_fields(fields, JournalKind::Combined) {
+                oom_memcg.attach(&mut event);
+                if tx.send(event).is_err() {
+                    return Ok(());
+                }
             }
         }
         // Infinite wait blocks until journal activity; `sd_journal_wait` calls
@@ -530,21 +668,33 @@ fn run_journalctl_once(
                 .take()
                 .map(|stderr| thread::spawn(move || read_bounded_stderr(stderr)));
             let mut saw_output = false;
+            let mut oom_memcg = OomMemcgTracker::default();
             if let Some(stdout) = child.stdout.take() {
                 for line in BufReader::new(stdout)
                     .lines()
                     .map_while(std::result::Result::ok)
                 {
                     saw_output = true;
-                    if let Some(event) = parse_journal_line(&line, kind)
-                        && tx.send(event).is_err()
+                    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if !is_known_message_id(field(&fields, "MESSAGE_ID").as_deref())
+                        && let Some(msg) = field(&fields, "MESSAGE")
                     {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(handle) = stderr_reader {
-                            let _ = handle.join();
+                        let ts = field(&fields, "__REALTIME_TIMESTAMP")
+                            .and_then(|s| s.parse::<u64>().ok());
+                        oom_memcg.observe_message(&msg, ts);
+                    }
+                    if let Some(mut event) = parse_fields(fields, kind) {
+                        oom_memcg.attach(&mut event);
+                        if tx.send(event).is_err() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            if let Some(handle) = stderr_reader {
+                                let _ = handle.join();
+                            }
+                            return JournalctlStep::Stop;
                         }
-                        return JournalctlStep::Stop;
                     }
                 }
             }
@@ -595,6 +745,7 @@ fn follow_journalctl_bin(program: &str, tx: &Sender<Event>, kind: JournalKind) {
 }
 
 /// Parses one `journalctl -o json` line.
+#[cfg(test)]
 fn parse_journal_line(line: &str, kind: JournalKind) -> Option<Event> {
     match serde_json::from_str(line).ok()? {
         Value::Object(fields) => parse_fields(fields, kind),
@@ -762,6 +913,104 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cgroup.program, "worker");
+
+        let mut tracker = OomMemcgTracker::default();
+        tracker.observe_message(
+            "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=user.slice,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p787636-i809360.scope,task_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p787636-i809360.scope,task=worker,pid=77,uid=1000",
+            Some(10_000_000),
+        );
+        let mut cgroup = cgroup;
+        cgroup.fields.insert(
+            "__REALTIME_TIMESTAMP".into(),
+            Value::String("10000100".into()),
+        );
+        tracker.attach(&mut cgroup);
+        assert_eq!(
+            field(&cgroup.fields, "OOM_USER_UNIT").as_deref(),
+            Some("run-p787636-i809360.scope")
+        );
+
+        // Stale or task-mismatched PID entries must not attach metadata to unrelated victims.
+        tracker.observe_message(
+            "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task=other,pid=77,uid=1000",
+            Some(10_000_000),
+        );
+        let mut wrong_task = parse_journal_line(
+            r#"{"MESSAGE":"Memory cgroup out of memory: Killed process 77 (worker) total-vm:5kB, UID:1000","__REALTIME_TIMESTAMP":"10000100"}"#,
+            JournalKind::Kernel,
+        )
+        .unwrap();
+        tracker.attach(&mut wrong_task);
+        assert!(field(&wrong_task.fields, "OOM_MEMCG").is_none());
+
+        tracker.observe_message(
+            "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task=worker,pid=77,uid=1000",
+            Some(10_000_000),
+        );
+        let mut stale = parse_journal_line(
+            r#"{"MESSAGE":"Memory cgroup out of memory: Killed process 77 (worker) total-vm:5kB, UID:1000","__REALTIME_TIMESTAMP":"20000000"}"#,
+            JournalKind::Kernel,
+        )
+        .unwrap();
+        tracker.attach(&mut stale);
+        assert!(field(&stale.fields, "OOM_MEMCG").is_none());
+
+        // Task names containing commas, `task=`, or trailing spaces must match verbatim.
+        for name in ["worker", "worker,1", "worker ", "a,task=x"] {
+            tracker.observe_message(
+                &format!(
+                    "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task={name},pid=88,uid=1000"
+                ),
+                Some(30_000_000),
+            );
+            let mut ev = parse_journal_line(
+                &format!(
+                    r#"{{"MESSAGE":"Memory cgroup out of memory: Killed process 88 ({name}) total-vm:5kB, UID:1000","__REALTIME_TIMESTAMP":"30000050"}}"#
+                ),
+                JournalKind::Kernel,
+            )
+            .unwrap();
+            tracker.attach(&mut ev);
+            assert_eq!(
+                field(&ev.fields, "OOM_MEMCG").as_deref(),
+                Some("/machine.slice/libpod-1.scope"),
+                "task={name:?}"
+            );
+        }
+
+        assert_eq!(
+            extract_user_unit_from_memcg(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/my-worker.service/sub"
+            ),
+            Some("my-worker.service")
+        );
+        // Task names containing commas, `task=`, or trailing spaces must match verbatim.
+        for name in ["worker", "worker,1", "worker ", "a,task=x"] {
+            tracker.observe_message(
+                &format!(
+                    "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task={name},pid=88,uid=1000"
+                ),
+                Some(30_000_000),
+            );
+            let mut ev = parse_journal_line(
+                &format!(
+                    r#"{{"MESSAGE":"Memory cgroup out of memory: Killed process 88 ({name}) total-vm:5kB, UID:1000","__REALTIME_TIMESTAMP":"30000050"}}"#
+                ),
+                JournalKind::Kernel,
+            )
+            .unwrap();
+            tracker.attach(&mut ev);
+            assert_eq!(
+                field(&ev.fields, "OOM_MEMCG").as_deref(),
+                Some("/machine.slice/libpod-1.scope"),
+                "task={name:?}"
+            );
+        }
+
+        assert_eq!(
+            extract_user_unit_from_memcg("/machine.slice/libpod-123.scope/container"),
+            None
+        );
     }
 
     #[test]

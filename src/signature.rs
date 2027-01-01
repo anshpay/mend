@@ -99,7 +99,96 @@ fn meaningful(frame: &Frame) -> bool {
     frame.function.is_some() || frame.module_offset.is_some()
 }
 
+/// Desktop/launcher prefixes whose systemd units carry ephemeral per-launch
+/// PID, timestamp, or random hex suffixes.
+const EPHEMERAL_UNIT_PREFIXES: &[&str] = &["app-", "app@", "flatpak-", "snap.", "omarchy-browser-"];
+
+/// Parses an AppImage FUSE mount path (`<tmpdir>/.mount_<prefix><6chars>/<relpath>`)
+/// into `(mount_root, app_prefix, relpath)`.
+///
+/// AppImage type2-runtime creates mount dirs via `mkdtemp(".mount_<prefix>XXXXXX")`.
+/// Returns `None` when the mount name is too short or does not end in a 6-byte
+/// ASCII mkdtemp suffix, preserving the original target instead of colliding.
+pub(crate) fn parse_appimage_path(path: &str) -> Option<(&str, &str, &str)> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let marker = "/.mount_";
+    let marker_idx = path.find(marker)?;
+    let after_marker = &path[marker_idx + marker.len()..];
+    let (raw_name, relpath) = after_marker.split_once('/')?;
+    if relpath.is_empty() || raw_name.len() <= 6 {
+        return None;
+    }
+    let suffix = raw_name.as_bytes().get(raw_name.len() - 6..)?;
+    if !suffix
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return None;
+    }
+    let app_prefix = &raw_name[..raw_name.len() - 6];
+    let mount_root = &path[..marker_idx + marker.len() + raw_name.len()];
+    Some((mount_root, app_prefix, relpath))
+}
+
+/// Normalizes ephemeral per-launch suffixes so repeated failures of the same
+/// app or desktop unit collapse into one crash group:
+/// - AppImage FUSE mounts (`/tmp/.mount_T3-CodEFPELk/t3code` -> `appimage:T3-Cod/t3code`)
+/// - Ephemeral desktop/launcher unit suffixes (`app-org.chromium.Chromium-3054729.scope`
+///   -> `app-org.chromium.Chromium.scope`, `app-firefox@<hex-uuid>.service` -> `app-firefox.service`)
+pub fn normalize_target(source: Source, target: &str) -> String {
+    match source {
+        Source::Coredump => {
+            if let Some((_, app_prefix, relpath)) = parse_appimage_path(target) {
+                return format!("appimage:{app_prefix}/{relpath}");
+            }
+            target.to_owned()
+        }
+        Source::Unit | Source::Oomd => normalize_unit_name(target),
+        _ => target.to_owned(),
+    }
+}
+
+fn is_hex_instance_token(token: &str) -> bool {
+    token.len() >= 8
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn normalize_unit_name(unit: &str) -> String {
+    if !EPHEMERAL_UNIT_PREFIXES.iter().any(|p| unit.starts_with(p)) {
+        return unit.to_owned();
+    }
+    if let Some(stem) = unit.strip_suffix(".scope") {
+        if let Some((prefix, suffix)) = stem.rsplit_once('-')
+            && !prefix.is_empty()
+            && ((!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+                || is_hex_instance_token(suffix))
+        {
+            return format!("{prefix}.scope");
+        }
+        return unit.to_owned();
+    }
+    if let Some(stem) = unit.strip_suffix(".service") {
+        if let Some((prefix, suffix)) = stem.rsplit_once('@')
+            && !prefix.is_empty()
+            && is_hex_instance_token(suffix)
+        {
+            return format!("{prefix}.service");
+        }
+        if let Some((prefix, suffix)) = stem.rsplit_once('-')
+            && !prefix.is_empty()
+            && is_hex_instance_token(suffix)
+        {
+            return format!("{prefix}.service");
+        }
+    }
+    unit.to_owned()
+}
+
 pub fn compute(input: &Input<'_>) -> Signature {
+    let target = normalize_target(input.source, input.target);
     let reason = input.reason.unwrap_or("-");
     let picked: Vec<_> = input
         .frames
@@ -109,15 +198,15 @@ pub fn compute(input: &Input<'_>) -> Signature {
         .collect();
     if picked.is_empty() {
         // Preserve Phase 1's exact coarse key and summary behavior.
-        let material = format!("v1\0{}\0{}\0{reason}", input.source, input.target);
+        let material = format!("v1\0{}\0{target}\0{reason}", input.source);
         return Signature {
             key: crate::util::sha256_bytes(material.as_bytes()),
-            summary: format!("{reason} in {}", basename(input.target)),
+            summary: format!("{reason} in {}", basename(&target)),
             quality: Quality::Coarse,
         };
     }
     let symbolized = picked.iter().any(|f| f.function.is_some());
-    let mut material = format!("v2\0{}\0{}\0{reason}", input.source, input.target);
+    let mut material = format!("v2\0{}\0{target}\0{reason}", input.source);
     for frame in &picked {
         material.push('\0');
         if let Some(function) = frame.function.as_deref() {
@@ -317,5 +406,68 @@ mod tests {
         assert_eq!(frames[0].source_file.as_deref(), Some("/app/main.js"));
         assert_eq!(frames[0].line, Some(12));
         assert_eq!(reason.as_deref(), Some("TypeError"));
+    }
+
+    #[test]
+    fn normalizes_appimage_mounts_and_instance_suffixed_units() {
+        let a = compute(&Input {
+            source: Source::Coredump,
+            target: "/tmp/.mount_T3-CodEFPELk/t3code",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        let b = compute(&Input {
+            source: Source::Coredump,
+            target: "/tmp/.mount_T3-CodcHBach/t3code",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        let other = compute(&Input {
+            source: Source::Coredump,
+            target: "/tmp/.mount_Cursor123456/t3code",
+            reason: Some("SIGSEGV"),
+            frames: &[],
+        });
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.summary, "SIGSEGV in t3code");
+        assert_ne!(a.key, other.key);
+
+        assert_eq!(
+            normalize_target(Source::Oomd, "app-org.chromium.Chromium-3054729.scope"),
+            "app-org.chromium.Chromium.scope"
+        );
+        assert_eq!(
+            normalize_target(Source::Oomd, "app-Hyprland-gtk\\x2dlaunch-6c42b6a3.scope"),
+            "app-Hyprland-gtk\\x2dlaunch.scope"
+        );
+        assert_eq!(
+            normalize_target(Source::Unit, "app-firefox@1a2b3c4d5e6f7890.service"),
+            "app-firefox.service"
+        );
+        assert_eq!(
+            normalize_target(Source::Unit, "omarchy-browser-1797999325012929068.service"),
+            "omarchy-browser.service"
+        );
+        // Persistent non-ephemeral names and short/malformed mount dirs stay intact.
+        assert_eq!(
+            normalize_target(Source::Unit, "app-plank\\x2dreloaded@autostart.service"),
+            "app-plank\\x2dreloaded@autostart.service"
+        );
+        assert_eq!(
+            normalize_target(Source::Unit, "worker@12345678.service"),
+            "worker@12345678.service"
+        );
+        assert_eq!(
+            normalize_target(Source::Unit, "worker-2.service"),
+            "worker-2.service"
+        );
+        assert_eq!(
+            normalize_target(Source::Coredump, "/tmp/.mount_short/AppRun"),
+            "/tmp/.mount_short/AppRun"
+        );
+        assert_eq!(
+            normalize_target(Source::Coredump, "/custom/tmp/.mount_Obsidi1a2b3c/AppRun"),
+            "appimage:Obsidi/AppRun"
+        );
     }
 }
