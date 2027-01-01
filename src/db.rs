@@ -283,12 +283,15 @@ fn inherited_legacy_group_state(
     group_program: &str,
 ) -> Result<InheritedGroupState> {
     let normalized_unit = matches!(crash.source, Source::Unit | Source::Oomd);
-    let normalized_appimage = crash.source == Source::Coredump
-        && crash
-            .exe
-            .as_deref()
-            .is_some_and(|e| crate::signature::normalize_target(crash.source, e) != e);
-    if !normalized_unit && !normalized_appimage {
+    let appimage_norm = if crash.source == Source::Coredump {
+        crash.exe.as_deref().and_then(|e| {
+            let norm = crate::signature::normalize_target(crash.source, e);
+            (norm != e).then_some(norm)
+        })
+    } else {
+        None
+    };
+    if !normalized_unit && appimage_norm.is_none() {
         return Ok(InheritedGroupState::default());
     }
     let exists: i64 = tx.query_row(
@@ -300,27 +303,47 @@ fn inherited_legacy_group_state(
         return Ok(InheritedGroupState::default());
     }
     let mut stmt = tx.prepare(
-        "SELECT status, last_notified, last_notified_version, last_burst_notified, program, summary
+        "SELECT id, status, last_notified, last_notified_version, last_burst_notified, program, summary
          FROM crash_groups
          WHERE source = ?1 AND status != 'open'
          ORDER BY CASE status WHEN 'muted' THEN 0 ELSE 1 END, last_seen DESC, id DESC",
     )?;
     let mut rows = stmt.query(params![crash.source])?;
     while let Some(row) = rows.next()? {
-        let status: String = row.get(0)?;
-        let program: String = row.get(4)?;
-        let summary: String = row.get(5)?;
+        let legacy_id: i64 = row.get(0)?;
+        let status: String = row.get(1)?;
+        let program: String = row.get(5)?;
+        let summary: String = row.get(6)?;
         let matches_legacy = if normalized_unit {
             crate::signature::normalize_target(crash.source, &program) == group_program
+        } else if let Some(target_norm) = appimage_norm.as_deref()
+            && program == crash.program
+            && summary == signature.summary
+        {
+            // Compare normalized executable paths from the legacy group's crashes
+            // so two different AppImages sharing a basename never inherit each other's mute.
+            let mut exe_stmt = tx.prepare(
+                "SELECT DISTINCT exe FROM crashes WHERE group_id = ?1 AND exe IS NOT NULL",
+            )?;
+            let mut exe_rows = exe_stmt.query([legacy_id])?;
+            let mut matched = false;
+            while let Some(exe_row) = exe_rows.next()? {
+                let legacy_exe: String = exe_row.get(0)?;
+                if crate::signature::normalize_target(crash.source, &legacy_exe) == target_norm {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
         } else {
-            program == crash.program && summary == signature.summary
+            false
         };
         if matches_legacy {
             return Ok(InheritedGroupState {
                 status: Some(status),
-                last_notified: row.get(1)?,
-                last_notified_version: row.get(2)?,
-                last_burst_notified: row.get(3)?,
+                last_notified: row.get(2)?,
+                last_notified_version: row.get(3)?,
+                last_burst_notified: row.get(4)?,
             });
         }
     }
@@ -2151,6 +2174,52 @@ mod tests {
         let (_, upgraded_group) = record_crash(&mut conn, &upgraded, &upgraded_sig).unwrap();
         assert_eq!(upgraded_group.status, "muted");
         assert_eq!(upgraded_group.last_notified, Some(10));
+
+        // Legacy AppImage mute only carries forward to the same AppImage prefix,
+        // not a different AppImage sharing the same inner binary basename.
+        conn.execute(
+            "INSERT INTO crash_groups (signature, summary, quality, source, program, first_seen, last_seen, count, last_notified, status)
+             VALUES ('legacy-foo-appimage', 'SIGSEGV in runner', 'Coarse', 'coredump', 'runner', 20, 20, 1, 20, 'muted')",
+            [],
+        )
+        .unwrap();
+        let legacy_foo_gid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO crashes (time, source, program, exe, signal, group_id)
+             VALUES (20, 'coredump', 'runner', '/tmp/.mount_FooApp123456/runner', 'SIGSEGV', ?1)",
+            [legacy_foo_gid],
+        )
+        .unwrap();
+        let foo_next = Crash {
+            time: 600,
+            source: Source::Coredump,
+            program: "runner".into(),
+            exe: Some("/tmp/.mount_FooApp999999/runner".into()),
+            signal: Some("SIGSEGV".into()),
+            ..Default::default()
+        };
+        let foo_sig = compute(&Input {
+            source: foo_next.source,
+            target: foo_next.exe.as_deref().unwrap(),
+            reason: foo_next.signal.as_deref(),
+            frames: &[],
+        });
+        let (_, foo_group) = record_crash(&mut conn, &foo_next, &foo_sig).unwrap();
+        assert_eq!(foo_group.status, "muted");
+
+        let bar_app = Crash {
+            time: 610,
+            exe: Some("/tmp/.mount_BarApp123456/runner".into()),
+            ..foo_next
+        };
+        let bar_sig = compute(&Input {
+            source: bar_app.source,
+            target: bar_app.exe.as_deref().unwrap(),
+            reason: bar_app.signal.as_deref(),
+            frames: &[],
+        });
+        let (_, bar_group) = record_crash(&mut conn, &bar_app, &bar_sig).unwrap();
+        assert_eq!(bar_group.status, "open");
     }
 
     #[test]

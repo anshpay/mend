@@ -258,12 +258,27 @@ where
         return None;
     }
     if let Some(memcg) = field(&event.fields, "OOM_MEMCG")
-        && !memcg.contains("/user@")
-        && !memcg.contains("/session-")
+        && is_container_memcg(&memcg)
     {
         return Some(NoiseReason::CgroupOom);
     }
     None
+}
+
+/// True for confirmed container/VM cgroups (`machine.slice`, Docker, Podman,
+/// CRI-O, containerd, Kubernetes, LXC), never arbitrary `system.slice` services.
+fn is_container_memcg(memcg: &str) -> bool {
+    memcg.split('/').any(|seg| {
+        seg == "machine.slice"
+            || seg == "docker"
+            || seg.starts_with("docker-")
+            || seg.starts_with("libpod-")
+            || seg.starts_with("podman-")
+            || seg.starts_with("crio-")
+            || seg.starts_with("containerd-")
+            || seg.starts_with("kubepods")
+            || seg.starts_with("lxc")
+    })
 }
 
 fn normalize_signal(signal: &str) -> &str {
@@ -913,6 +928,30 @@ mod tests {
                 |_, _| false
             ),
             Some(NoiseReason::CgroupOom)
+        );
+
+        // Persistent system service (system.slice without OOM_USER_UNIT) -> kept!
+        let system_service_oom = make_event(
+            Source::Oom,
+            "worker",
+            None,
+            Some("OOM kill"),
+            &[
+                (
+                    "MESSAGE",
+                    "Memory cgroup out of memory: Killed process 42 (worker)",
+                ),
+                ("OOM_MEMCG", "/system.slice/worker.service"),
+            ],
+        );
+        assert_eq!(
+            classify_noise(
+                &system_service_oom,
+                true,
+                |_| Some(UnitState::Persistent),
+                |_, _| false
+            ),
+            None
         );
 
         // Persistent user service (e.g. MemoryMax + OOMPolicy=continue) -> kept!
