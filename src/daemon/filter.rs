@@ -265,20 +265,31 @@ where
     None
 }
 
-/// True for confirmed container/VM cgroups (`machine.slice`, Docker, Podman,
-/// CRI-O, containerd, Kubernetes, LXC), never arbitrary `system.slice` services.
+/// True for confirmed container/VM cgroups (systemd `.scope` units for container
+/// runtimes, `machine.slice`, and cgroupfs container roots), never persistent
+/// `system.slice/*.service` units like `docker-backup.service` or `lxcfs.service`.
 fn is_container_memcg(memcg: &str) -> bool {
-    memcg.split('/').any(|seg| {
-        seg == "machine.slice"
-            || seg == "docker"
-            || seg.starts_with("docker-")
-            || seg.starts_with("libpod-")
-            || seg.starts_with("podman-")
-            || seg.starts_with("crio-")
-            || seg.starts_with("containerd-")
-            || seg.starts_with("kubepods")
-            || seg.starts_with("lxc")
-    })
+    let mut segments = memcg.split('/').filter(|seg| !seg.is_empty());
+    let first = segments.next();
+    for seg in first.into_iter().chain(segments) {
+        if seg == "machine.slice"
+            || seg == "kubepods.slice"
+            || seg.starts_with("kubepods-")
+            || seg.starts_with("lxc.payload.")
+            || seg.starts_with("lxc.monitor.")
+        {
+            return true;
+        }
+        if let Some(stem) = seg.strip_suffix(".scope")
+            && ["docker-", "libpod-", "podman-", "crio-", "containerd-"]
+                .iter()
+                .any(|prefix| stem.strip_prefix(prefix).is_some_and(|id| !id.is_empty()))
+        {
+            return true;
+        }
+    }
+    // Cgroupfs root-level container directories (`/docker/<id>`, `/kubepods/...`, `/lxc/<name>`).
+    matches!(first, Some("docker" | "kubepods" | "lxc"))
 }
 
 fn normalize_signal(signal: &str) -> &str {
@@ -930,8 +941,39 @@ mod tests {
             Some(NoiseReason::CgroupOom)
         );
 
-        // Persistent system service (system.slice without OOM_USER_UNIT) -> kept!
-        let system_service_oom = make_event(
+        // Persistent system services (even with container-like prefixes) -> kept!
+        for memcg in [
+            "/system.slice/worker.service",
+            "/system.slice/docker-backup.service",
+            "/system.slice/lxcfs.service",
+        ] {
+            let system_service_oom = make_event(
+                Source::Oom,
+                "worker",
+                None,
+                Some("OOM kill"),
+                &[
+                    (
+                        "MESSAGE",
+                        "Memory cgroup out of memory: Killed process 42 (worker)",
+                    ),
+                    ("OOM_MEMCG", memcg),
+                ],
+            );
+            assert_eq!(
+                classify_noise(
+                    &system_service_oom,
+                    true,
+                    |_| Some(UnitState::Persistent),
+                    |_, _| false
+                ),
+                None,
+                "{memcg}"
+            );
+        }
+
+        // Systemd container scope under system.slice -> dropped.
+        let docker_scope_oom = make_event(
             Source::Oom,
             "worker",
             None,
@@ -941,17 +983,17 @@ mod tests {
                     "MESSAGE",
                     "Memory cgroup out of memory: Killed process 42 (worker)",
                 ),
-                ("OOM_MEMCG", "/system.slice/worker.service"),
+                ("OOM_MEMCG", "/system.slice/docker-0123456789abcdef.scope"),
             ],
         );
         assert_eq!(
             classify_noise(
-                &system_service_oom,
+                &docker_scope_oom,
                 true,
                 |_| Some(UnitState::Persistent),
                 |_, _| false
             ),
-            None
+            Some(NoiseReason::CgroupOom)
         );
 
         // Persistent user service (e.g. MemoryMax + OOMPolicy=continue) -> kept!

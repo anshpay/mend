@@ -234,20 +234,26 @@ impl OomMemcgTracker {
 
 fn parse_oom_kill_memcg(message: &str) -> Option<(i64, String, String)> {
     let tail = message.split_once("oom-kill:")?.1;
-    let mut pid = None;
-    let mut task = None;
+    // Linux formats `oom-kill:...,task_memcg=<path>,task=<comm>,pid=<pid>,uid=<uid>`,
+    // and `<comm>` may contain commas or spaces. Anchor on `,pid=` from the right
+    // and `,task=` before it so the full raw task name is preserved verbatim.
+    let (before_pid, pid_and_rest) = tail.rsplit_once(",pid=")?;
+    let pid: i64 = pid_and_rest
+        .split([',', ' ', '\t', '\r', '\n'])
+        .next()?
+        .parse()
+        .ok()?;
+    let (before_task, raw_task) = before_pid
+        .rsplit_once(",task=")
+        .or_else(|| before_pid.strip_prefix("task=").map(|t| ("", t)))?;
+    if raw_task.is_empty() {
+        return None;
+    }
     let mut task_memcg = None;
     let mut oom_memcg = None;
-    for part in tail.split(',') {
+    for part in before_task.split(',') {
         let token = part.trim();
-        if let Some(v) = token.strip_prefix("pid=") {
-            pid = v.split_whitespace().next()?.parse().ok();
-        } else if let Some(v) = token.strip_prefix("task=") {
-            let name = v.trim();
-            if !name.is_empty() {
-                task = Some(name.to_owned());
-            }
-        } else if let Some(v) = token.strip_prefix("task_memcg=") {
+        if let Some(v) = token.strip_prefix("task_memcg=") {
             let path = v.split_whitespace().next()?;
             if path.starts_with('/') {
                 task_memcg = Some(path.to_owned());
@@ -259,7 +265,7 @@ fn parse_oom_kill_memcg(message: &str) -> Option<(i64, String, String)> {
             }
         }
     }
-    Some((pid?, task?, task_memcg.or(oom_memcg)?))
+    Some((pid, raw_task.to_owned(), task_memcg.or(oom_memcg)?))
 }
 
 fn extract_user_unit_from_memcg(memcg: &str) -> Option<&str> {
@@ -949,12 +955,58 @@ mod tests {
         tracker.attach(&mut stale);
         assert!(field(&stale.fields, "OOM_MEMCG").is_none());
 
+        // Task names containing commas or trailing spaces must match verbatim.
+        for name in ["worker", "worker,1", "worker "] {
+            tracker.observe_message(
+                &format!(
+                    "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task={name},pid=88,uid=1000"
+                ),
+                Some(30_000_000),
+            );
+            let mut ev = parse_journal_line(
+                &format!(
+                    r#"{{"MESSAGE":"Memory cgroup out of memory: Killed process 88 ({name}) total-vm:5kB, UID:1000","__REALTIME_TIMESTAMP":"30000050"}}"#
+                ),
+                JournalKind::Kernel,
+            )
+            .unwrap();
+            tracker.attach(&mut ev);
+            assert_eq!(
+                field(&ev.fields, "OOM_MEMCG").as_deref(),
+                Some("/machine.slice/libpod-1.scope"),
+                "task={name:?}"
+            );
+        }
+
         assert_eq!(
             extract_user_unit_from_memcg(
                 "/user.slice/user-1000.slice/user@1000.service/app.slice/my-worker.service/sub"
             ),
             Some("my-worker.service")
         );
+        // Task names containing commas or trailing spaces must match verbatim.
+        for name in ["worker", "worker,1", "worker "] {
+            tracker.observe_message(
+                &format!(
+                    "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task={name},pid=88,uid=1000"
+                ),
+                Some(30_000_000),
+            );
+            let mut ev = parse_journal_line(
+                &format!(
+                    r#"{{"MESSAGE":"Memory cgroup out of memory: Killed process 88 ({name}) total-vm:5kB, UID:1000","__REALTIME_TIMESTAMP":"30000050"}}"#
+                ),
+                JournalKind::Kernel,
+            )
+            .unwrap();
+            tracker.attach(&mut ev);
+            assert_eq!(
+                field(&ev.fields, "OOM_MEMCG").as_deref(),
+                Some("/machine.slice/libpod-1.scope"),
+                "task={name:?}"
+            );
+        }
+
         assert_eq!(
             extract_user_unit_from_memcg("/machine.slice/libpod-123.scope/container"),
             None
