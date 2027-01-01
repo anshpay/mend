@@ -96,9 +96,9 @@ substring or `*` wildcard patterns), `coredump_notify` (`auto`, `always`, or
 symbolization for background crash grouping), and `record_background_noise`
 (default `false`; when `false`, the daemon drops non-crash signals like
 `SIGQUIT`/`SIGXFSZ`, transient non-app units and `systemd-run` jobs, headless
-browser runs, AppImage FUSE unmount `SIGBUS`, duplicate `unit` failures for
-recorded `core-dump`/`oom-kill` companions and `.scope` units, and cgroup-capped
-kernel OOMs). `MEND_DEDUPE_SECONDS`, comma-separated `MEND_IGNORE`, and boolean
+browser runs, detached-mount AppImage `SIGBUS`, duplicate `unit` failures for
+recorded `core-dump`/`oom-kill` companions and non-OOM `.scope` units, and
+confirmed transient/container cgroup OOMs). `MEND_DEDUPE_SECONDS`, comma-separated `MEND_IGNORE`, and boolean
 `MEND_RECORD_BACKGROUND_NOISE` override the corresponding file settings.
 
 ## Resource measurements

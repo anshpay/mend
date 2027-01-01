@@ -112,7 +112,6 @@ fn consume(rx: Receiver<Event>) -> Result<()> {
                     &event,
                     is_live,
                     |unit| unit_state_cache.get_or_query(unit, now),
-                    |path| path.exists(),
                     |unit, kind| {
                         let source = match kind {
                             filter::CompanionKind::Coredump => Source::Coredump,
@@ -739,6 +738,8 @@ const INTERESTING_FIELD_KEYS: &[&str] = &[
     "MESSAGE_ID",
     "MESSAGE",
     "MEMORY_PSI",
+    "OOM_MEMCG",
+    "OOM_USER_UNIT",
     "SUSPECTED_PROCESS",
     "_UID",
     "COREDUMP_UID",

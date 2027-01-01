@@ -5,7 +5,6 @@
 //! `systemd-run` jobs, deliberate test signals, and duplicate unit events.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::process::Command;
 
 use super::{Event, field};
@@ -117,39 +116,35 @@ pub(super) enum NoiseReason {
 }
 
 /// Returns `Some(reason)` when `event` is non-actionable background noise that
-/// should be skipped by default. Fails open (returns `None`) when unit state
-/// is unavailable, and restricts filesystem/`NotFound` checks to live events
-/// (`is_live == true`) so replayed crashes after downtime are not lost.
-pub(super) fn classify_noise<U, P, C>(
+/// should be skipped by default. Fails open (returns `None`) when unit or
+/// cgroup state is unavailable, and restricts `NotFound` unit checks to live
+/// events (`is_live == true`) so replayed crashes after downtime are not lost.
+pub(super) fn classify_noise<U, C>(
     event: &Event,
     is_live: bool,
     mut unit_state: U,
-    path_exists: P,
     mut has_companion: C,
 ) -> Option<NoiseReason>
 where
     U: FnMut(&str) -> Option<UnitState>,
-    P: Fn(&Path) -> bool,
     C: FnMut(&str, CompanionKind) -> bool,
 {
     match event.source {
-        Source::Coredump => classify_coredump_noise(event, is_live, &mut unit_state, &path_exists),
+        Source::Coredump => classify_coredump_noise(event, is_live, &mut unit_state),
         Source::Unit => classify_unit_noise(event, is_live, &mut unit_state, &mut has_companion),
         Source::Oomd => classify_oomd_noise(event, is_live, &mut unit_state),
-        Source::Oom => classify_oom_noise(event),
+        Source::Oom => classify_oom_noise(event, is_live, &mut unit_state),
         Source::Crashpad | Source::Gpu | Source::Wrapper => None,
     }
 }
 
-fn classify_coredump_noise<U, P>(
+fn classify_coredump_noise<U>(
     event: &Event,
     is_live: bool,
     unit_state: &mut U,
-    path_exists: &P,
 ) -> Option<NoiseReason>
 where
     U: FnMut(&str) -> Option<UnitState>,
-    P: Fn(&Path) -> bool,
 {
     if event
         .signal
@@ -177,7 +172,7 @@ where
     }
 
     if event.signal.as_deref().is_some_and(is_sigbus)
-        && is_appimage_unmount_sigbus(event.exe.as_deref(), &cmdline, is_live, path_exists)
+        && is_appimage_unmount_sigbus(event.exe.as_deref(), &cmdline)
     {
         return Some(NoiseReason::AppImageUnmountSigbus);
     }
@@ -238,9 +233,34 @@ where
     None
 }
 
-fn classify_oom_noise(event: &Event) -> Option<NoiseReason> {
+fn classify_oom_noise<U>(event: &Event, is_live: bool, unit_state: &mut U) -> Option<NoiseReason>
+where
+    U: FnMut(&str) -> Option<UnitState>,
+{
     let message = field(&event.fields, "MESSAGE").unwrap_or_default();
-    if message.contains("Memory cgroup out of memory:") {
+    if !message.contains("Memory cgroup out of memory:") {
+        return None;
+    }
+    // Only drop cgroup OOM kills when the preceding `oom-kill:` kernel line
+    // confirms a non-app transient user unit or non-user container cgroup.
+    // Persistent user services (e.g. `MemoryMax=` with `OOMPolicy=continue`),
+    // desktop app scopes, login sessions, and unattributed cgroup OOMs fail
+    // open so no real failure is silently lost.
+    if let Some(unit) = field(&event.fields, "OOM_USER_UNIT") {
+        if !unit.is_empty()
+            && !is_app_unit(&unit)
+            && unit != "init.scope"
+            && !unit.starts_with("session-")
+            && is_transient_unit(&unit, is_live, unit_state)
+        {
+            return Some(NoiseReason::CgroupOom);
+        }
+        return None;
+    }
+    if let Some(memcg) = field(&event.fields, "OOM_MEMCG")
+        && !memcg.contains("/user@")
+        && !memcg.contains("/session-")
+    {
         return Some(NoiseReason::CgroupOom);
     }
     None
@@ -313,26 +333,19 @@ fn is_headless_browser_cmdline(cmdline: &str) -> bool {
     })
 }
 
-fn is_appimage_unmount_sigbus<P>(
-    exe: Option<&str>,
-    cmdline: &str,
-    is_live: bool,
-    path_exists: &P,
-) -> bool
-where
-    P: Fn(&Path) -> bool,
-{
+fn is_appimage_unmount_sigbus(exe: Option<&str>, cmdline: &str) -> bool {
     let Some(exe) = exe else {
         return false;
     };
-    if let Some((mount_root, _, _)) = parse_appimage_path(exe) {
-        // Only consult the live filesystem on live events; during catchup after
-        // daemon downtime a historical AppImage mount may already be gone.
-        return is_live && !path_exists(Path::new(mount_root));
+    // Only drop AppImage SIGBUS when the kernel itself already reported a
+    // detached mount-relative `COREDUMP_EXE` (`/<relpath>`) while argv[0] still
+    // points into `.../.mount_<dir>/<relpath>`. Do not infer unmount from
+    // post-hoc filesystem absence, since a genuine SIGBUS crash closes the
+    // AppImage runtime's keepalive pipe and removes the mount before the daemon
+    // evaluates the event.
+    if parse_appimage_path(exe).is_some() {
+        return false;
     }
-    // When the FUSE mount was already detached before the kernel generated the
-    // coredump, `COREDUMP_EXE` is reported as `/<relpath>` relative to the mount
-    // root while argv[0] in `COREDUMP_CMDLINE` points to `.../.mount_<dir>/<relpath>`.
     split_cmdline(cmdline)
         .first()
         .and_then(|argv0| parse_appimage_path(argv0))
@@ -571,7 +584,7 @@ mod tests {
             };
             let ev = make_event(Source::Coredump, prog, Some(exe), Some(sig), &extra);
             assert_eq!(
-                classify_noise(&ev, is_live, |_| state, |_| true, |_, _| false),
+                classify_noise(&ev, is_live, |_| state, |_, _| false),
                 expected,
                 "{prog}/{sig}/{unit} live={is_live}"
             );
@@ -593,7 +606,6 @@ mod tests {
                 &tty,
                 true,
                 |_| panic!("must not query systemctl --user for system cgroups"),
-                |_| true,
                 |_, _| false,
             ),
             None
@@ -619,20 +631,13 @@ mod tests {
                     &ev,
                     true,
                     |_| Some(UnitState::Persistent),
-                    |_| true,
                     |_, k| k == expected_kind,
                 ),
                 Some(NoiseReason::DuplicateUnitResult),
                 "{result} with companion"
             );
             assert_eq!(
-                classify_noise(
-                    &ev,
-                    true,
-                    |_| Some(UnitState::Persistent),
-                    |_| true,
-                    |_, _| false,
-                ),
+                classify_noise(&ev, true, |_| Some(UnitState::Persistent), |_, _| false),
                 None,
                 "{result} without companion must be kept"
             );
@@ -652,7 +657,6 @@ mod tests {
                 &app_scope,
                 true,
                 |_| Some(UnitState::Persistent),
-                |_| true,
                 |_, _| false
             ),
             Some(NoiseReason::ScopeUnitFailure)
@@ -669,7 +673,6 @@ mod tests {
                 &app_scope_oom,
                 true,
                 |_| Some(UnitState::Transient),
-                |_| true,
                 |_, _| false
             ),
             None
@@ -679,7 +682,6 @@ mod tests {
                 &app_scope_oom,
                 true,
                 |_| Some(UnitState::Transient),
-                |_| true,
                 |_, k| k == CompanionKind::Oomd
             ),
             Some(NoiseReason::DuplicateUnitResult)
@@ -696,7 +698,6 @@ mod tests {
                 &agent_scope_oom,
                 true,
                 |_| Some(UnitState::Transient),
-                |_| true,
                 |_, _| false
             ),
             Some(NoiseReason::ScopeUnitFailure)
@@ -714,7 +715,6 @@ mod tests {
                 &app_service,
                 true,
                 |_| Some(UnitState::Transient),
-                |_| true,
                 |_, _| false
             ),
             None
@@ -732,7 +732,6 @@ mod tests {
                 &run_job,
                 false,
                 |_| panic!("auto run-p*-i* should short-circuit"),
-                |_| true,
                 |_, _| false,
             ),
             Some(NoiseReason::TransientUnit)
@@ -781,13 +780,7 @@ mod tests {
                 &[("COREDUMP_CMDLINE", cmd)],
             );
             assert_eq!(
-                classify_noise(
-                    &ev,
-                    true,
-                    |_| Some(UnitState::Persistent),
-                    |_| true,
-                    |_, _| false
-                ),
+                classify_noise(&ev, true, |_| Some(UnitState::Persistent), |_, _| false),
                 *expected,
                 "{prog}: {cmd}"
             );
@@ -795,45 +788,17 @@ mod tests {
     }
 
     #[test]
-    fn appimage_unmount_sigbus_respects_liveness_and_exact_detached_relpath() {
-        let live_unmounted = make_event(
+    fn appimage_unmount_sigbus_only_drops_kernel_detached_mount() {
+        // Non-detached AppImage SIGBUS must be kept (a real crash can remove the mount on exit).
+        let mounted = make_event(
             Source::Coredump,
             "t3code",
             Some("/tmp/.mount_T3-CodojoGFM/t3code"),
             Some("SIGBUS"),
             &[("COREDUMP_USER_UNIT", "app-com.t3tools.T3Code-841606.scope")],
         );
-        // Live event with gone mount -> dropped.
         assert_eq!(
-            classify_noise(
-                &live_unmounted,
-                true,
-                |_| Some(UnitState::Transient),
-                |_| false,
-                |_, _| false
-            ),
-            Some(NoiseReason::AppImageUnmountSigbus)
-        );
-        // Replayed event with gone mount -> kept (mount could have disappeared later).
-        assert_eq!(
-            classify_noise(
-                &live_unmounted,
-                false,
-                |_| Some(UnitState::Transient),
-                |_| false,
-                |_, _| false
-            ),
-            None
-        );
-        // Live event with existing mount -> kept.
-        assert_eq!(
-            classify_noise(
-                &live_unmounted,
-                true,
-                |_| Some(UnitState::Transient),
-                |_| true,
-                |_, _| false
-            ),
+            classify_noise(&mounted, true, |_| Some(UnitState::Transient), |_, _| false),
             None
         );
 
@@ -856,7 +821,6 @@ mod tests {
                 &detached,
                 false,
                 |_| Some(UnitState::Transient),
-                |_| true,
                 |_, _| false
             ),
             Some(NoiseReason::AppImageUnmountSigbus)
@@ -878,7 +842,6 @@ mod tests {
                 &unrelated_exe,
                 true,
                 |_| Some(UnitState::Persistent),
-                |_| true,
                 |_, _| false
             ),
             None
@@ -893,38 +856,138 @@ mod tests {
             &[("COREDUMP_USER_UNIT", "app-com.t3tools.T3Code-841606.scope")],
         );
         assert_eq!(
-            classify_noise(
-                &segv,
-                true,
-                |_| Some(UnitState::Transient),
-                |_| false,
-                |_, _| false
-            ),
+            classify_noise(&segv, true, |_| Some(UnitState::Transient), |_, _| false),
             None
         );
     }
 
     #[test]
     fn oom_and_oomd_filtering() {
-        let cgroup_oom = make_event(
+        // Cgroup OOM in a transient user scope -> dropped.
+        let transient_cgroup_oom = make_event(
+            Source::Oom,
+            "pkg-manifest",
+            None,
+            Some("OOM kill"),
+            &[
+                (
+                    "MESSAGE",
+                    "Memory cgroup out of memory: Killed process 42 (pkg-manifest)",
+                ),
+                (
+                    "OOM_MEMCG",
+                    "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p787636-i809360.scope",
+                ),
+                ("OOM_USER_UNIT", "run-p787636-i809360.scope"),
+            ],
+        );
+        assert_eq!(
+            classify_noise(
+                &transient_cgroup_oom,
+                true,
+                |_| Some(UnitState::Persistent),
+                |_, _| false
+            ),
+            Some(NoiseReason::CgroupOom)
+        );
+
+        // Cgroup OOM in a non-user container cgroup -> dropped.
+        let container_cgroup_oom = make_event(
             Source::Oom,
             "pacman",
             None,
             Some("OOM kill"),
+            &[
+                (
+                    "MESSAGE",
+                    "Memory cgroup out of memory: Killed process 42 (pacman)",
+                ),
+                ("OOM_MEMCG", "/machine.slice/libpod-1234.scope/container"),
+            ],
+        );
+        assert_eq!(
+            classify_noise(
+                &container_cgroup_oom,
+                true,
+                |_| Some(UnitState::Persistent),
+                |_, _| false
+            ),
+            Some(NoiseReason::CgroupOom)
+        );
+
+        // Persistent user service (e.g. MemoryMax + OOMPolicy=continue) -> kept!
+        let persistent_service_oom = make_event(
+            Source::Oom,
+            "worker",
+            None,
+            Some("OOM kill"),
+            &[
+                (
+                    "MESSAGE",
+                    "Memory cgroup out of memory: Killed process 42 (worker)",
+                ),
+                (
+                    "OOM_MEMCG",
+                    "/user.slice/user-1000.slice/user@1000.service/app.slice/my-worker.service",
+                ),
+                ("OOM_USER_UNIT", "my-worker.service"),
+            ],
+        );
+        assert_eq!(
+            classify_noise(
+                &persistent_service_oom,
+                true,
+                |_| Some(UnitState::Persistent),
+                |_, _| false
+            ),
+            None
+        );
+
+        // Desktop app scope cgroup OOM and unattributed cgroup OOM -> fail open (kept).
+        let app_cgroup_oom = make_event(
+            Source::Oom,
+            "brave",
+            None,
+            Some("OOM kill"),
+            &[
+                (
+                    "MESSAGE",
+                    "Memory cgroup out of memory: Killed process 42 (brave)",
+                ),
+                (
+                    "OOM_MEMCG",
+                    "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.chromium.Chromium-123.scope",
+                ),
+                ("OOM_USER_UNIT", "app-org.chromium.Chromium-123.scope"),
+            ],
+        );
+        assert_eq!(
+            classify_noise(
+                &app_cgroup_oom,
+                true,
+                |_| Some(UnitState::Transient),
+                |_, _| false
+            ),
+            None
+        );
+        let unattributed_cgroup_oom = make_event(
+            Source::Oom,
+            "worker",
+            None,
+            Some("OOM kill"),
             &[(
                 "MESSAGE",
-                "Memory cgroup out of memory: Killed process 42 (pacman)",
+                "Memory cgroup out of memory: Killed process 42 (worker)",
             )],
         );
         assert_eq!(
             classify_noise(
-                &cgroup_oom,
+                &unattributed_cgroup_oom,
                 true,
                 |_| Some(UnitState::Persistent),
-                |_| true,
                 |_, _| false
             ),
-            Some(NoiseReason::CgroupOom)
+            None
         );
 
         let host_oom = make_event(
@@ -939,7 +1002,6 @@ mod tests {
                 &host_oom,
                 true,
                 |_| Some(UnitState::Persistent),
-                |_| true,
                 |_, _| false
             ),
             None
@@ -953,7 +1015,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            classify_noise(&agent_oomd, false, |_| None, |_| true, |_, _| false),
+            classify_noise(&agent_oomd, false, |_| None, |_, _| false),
             Some(NoiseReason::TransientUnit)
         );
 
@@ -969,7 +1031,6 @@ mod tests {
                 &app_oomd,
                 true,
                 |_| Some(UnitState::Transient),
-                |_| true,
                 |_, _| false
             ),
             None
