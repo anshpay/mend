@@ -244,7 +244,7 @@ fn parse_oom_kill_memcg(message: &str) -> Option<(i64, String, String)> {
         .parse()
         .ok()?;
     let (before_task, raw_task) = before_pid
-        .rsplit_once(",task=")
+        .split_once(",task=")
         .or_else(|| before_pid.strip_prefix("task=").map(|t| ("", t)))?;
     if raw_task.is_empty() {
         return None;
@@ -955,8 +955,8 @@ mod tests {
         tracker.attach(&mut stale);
         assert!(field(&stale.fields, "OOM_MEMCG").is_none());
 
-        // Task names containing commas or trailing spaces must match verbatim.
-        for name in ["worker", "worker,1", "worker "] {
+        // Task names containing commas, `task=`, or trailing spaces must match verbatim.
+        for name in ["worker", "worker,1", "worker ", "a,task=x"] {
             tracker.observe_message(
                 &format!(
                     "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task={name},pid=88,uid=1000"
@@ -984,8 +984,8 @@ mod tests {
             ),
             Some("my-worker.service")
         );
-        // Task names containing commas or trailing spaces must match verbatim.
-        for name in ["worker", "worker,1", "worker "] {
+        // Task names containing commas, `task=`, or trailing spaces must match verbatim.
+        for name in ["worker", "worker,1", "worker ", "a,task=x"] {
             tracker.observe_message(
                 &format!(
                     "oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/machine.slice/libpod-1.scope,task={name},pid=88,uid=1000"

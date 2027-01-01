@@ -272,9 +272,12 @@ fn is_container_memcg(memcg: &str) -> bool {
     let mut segments = memcg.split('/').filter(|seg| !seg.is_empty());
     let first = segments.next();
     for seg in first.into_iter().chain(segments) {
+        if seg.ends_with(".service") {
+            continue;
+        }
         if seg == "machine.slice"
             || seg == "kubepods.slice"
-            || seg.starts_with("kubepods-")
+            || (seg.starts_with("kubepods-") && seg.ends_with(".slice"))
             || seg.starts_with("lxc.payload.")
             || seg.starts_with("lxc.monitor.")
         {
@@ -946,6 +949,8 @@ mod tests {
             "/system.slice/worker.service",
             "/system.slice/docker-backup.service",
             "/system.slice/lxcfs.service",
+            "/system.slice/kubepods-backup.service",
+            "/system.slice/lxc.payload.collector.service",
         ] {
             let system_service_oom = make_event(
                 Source::Oom,
